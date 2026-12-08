@@ -4,6 +4,7 @@ from typing import Any
 import gpsoauth
 import keyring
 import pytest
+import requests
 from keyring.errors import KeyringError
 
 from mfit2keep import keep_auth, secure_io
@@ -186,4 +187,44 @@ def test_reading_from_the_plaintext_file_warns(monkeypatch: pytest.MonkeyPatch) 
         keep_auth.store(KeepCredentials("eu@gmail.com", "aas_et/abc", "dead"))
 
     with pytest.warns(keep_auth.KeyringUnavailableWarning, match="texto puro"):
+        keep_auth.load(settings())
+
+
+def test_store_in_keyring_removes_stale_plaintext_file(
+    fake_keyring: dict[tuple[str, str], str],
+) -> None:
+    keep_auth.TOKEN_FILE.write_text('{"email":"a","master_token":"b"}', encoding="utf-8")
+
+    keep_auth.store(KeepCredentials("eu@gmail.com", "aas_et/abc", "dead"))
+
+    assert not keep_auth.TOKEN_FILE.exists()
+
+
+async def test_exchange_network_error_becomes_keep_auth_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def explode(*_args: object, **_kwargs: object) -> None:
+        raise requests.ConnectionError("sem rede")
+
+    monkeypatch.setattr(gpsoauth, "exchange_token", explode)
+
+    with pytest.raises(KeepAuthError, match="conectar ao Google"):
+        await keep_auth.exchange_oauth_token("eu@gmail.com", "oauth2_4/x")
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "[1, 2, 3]",
+        "null",
+        '{"email": "", "master_token": "aas_et/abc"}',
+        '{"email": "eu@gmail.com", "master_token": ""}',
+    ],
+)
+def test_load_rejects_invalid_or_empty_credential_payload(
+    fake_keyring: dict[tuple[str, str], str], payload: str
+) -> None:
+    fake_keyring[(keep_auth.SERVICE, "eu@gmail.com")] = payload
+
+    with pytest.raises(KeepAuthError, match="corrompidas"):
         keep_auth.load(settings())

@@ -31,7 +31,7 @@ from keyring.errors import KeyringError
 
 from mfit2keep import secrets_store
 from mfit2keep.config import STATE_DIR, Settings, state_dir
-from mfit2keep.secure_io import write_secret
+from mfit2keep.secure_io import ensure_private_dir, write_secret
 
 SERVICE = "mfit2keep"
 #: Chave de fallback no keyring, para quando a conta não está no .env.
@@ -86,11 +86,15 @@ async def exchange_oauth_token(email: str, oauth_token: str, device_id: str | No
     para este ritual, que acontece uma vez na vida.
     """
     import gpsoauth
+    import requests
 
     device_id = device_id or new_device_id()
-    response = await asyncio.to_thread(
-        gpsoauth.exchange_token, email, oauth_token.strip(), device_id
-    )
+    try:
+        response = await asyncio.to_thread(
+            gpsoauth.exchange_token, email, oauth_token.strip(), device_id
+        )
+    except requests.RequestException as error:
+        raise KeepAuthError(f"Não foi possível conectar ao Google: {error}") from error
 
     token = response.get("Token")
     if not token:
@@ -130,6 +134,7 @@ def store(credentials: KeepCredentials) -> str:
         # degradaria para texto puro em silêncio — justamente quando ninguém
         # está olhando. O arquivo já nasce 0600, mas o aviso é obrigatório.
         token_file = _token_file()
+        ensure_private_dir(token_file.parent)
         write_secret(token_file, payload)
         warnings.warn(
             f"Keyring indisponível: o master token foi gravado em texto puro em {token_file}. "
@@ -139,6 +144,7 @@ def store(credentials: KeepCredentials) -> str:
             stacklevel=2,
         )
         return str(token_file)
+    _token_file().unlink(missing_ok=True)
     return f"keyring ({SERVICE})"
 
 
@@ -165,7 +171,10 @@ def load(settings: Settings) -> KeepCredentials:
     token_file = _token_file()
 
     if payload is None and token_file.exists():
-        payload = token_file.read_text(encoding="utf-8")
+        try:
+            payload = token_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise KeepAuthError(f"Não consegui ler {token_file}: {exc}") from exc
         warnings.warn(
             f"Master token lido de {token_file}, em texto puro. "
             "Refaça `mfit2keep keep-login` numa sessão gráfica para movê-lo ao keyring.",
@@ -178,13 +187,26 @@ def load(settings: Settings) -> KeepCredentials:
 
     try:
         data = json.loads(payload)
-        return KeepCredentials(
-            email=data["email"],
-            master_token=data["master_token"],
-            device_id=data.get("device_id") or new_device_id(),
-        )
-    except (ValueError, KeyError) as exc:
+        if not isinstance(data, dict):
+            raise ValueError("formato inválido")
+        stored_email = data["email"]
+        master_token = data["master_token"]
+        device_id = data.get("device_id")
+        if not isinstance(stored_email, str) or not stored_email.strip():
+            raise ValueError("e-mail ausente")
+        if not isinstance(master_token, str) or not master_token.strip():
+            raise ValueError("master_token ausente")
+        if device_id is not None and not isinstance(device_id, str):
+            raise ValueError("device_id inválido")
+    except (ValueError, KeyError, TypeError) as exc:
         raise KeepAuthError(f"Credenciais do Keep corrompidas: {exc}") from exc
+
+    _reject_oauth_cookie(master_token)
+    return KeepCredentials(
+        email=stored_email,
+        master_token=master_token,
+        device_id=device_id or new_device_id(),
+    )
 
 
 def _reject_oauth_cookie(token: str) -> None:
