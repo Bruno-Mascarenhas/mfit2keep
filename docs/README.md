@@ -8,7 +8,7 @@ quando alguém vai mexer no código.**
 [![Ruff](https://img.shields.io/badge/lint-ruff-D7FF64?logo=ruff&logoColor=black)](https://docs.astral.sh/ruff/)
 [![mypy strict](https://img.shields.io/badge/mypy-strict-2A6DB2)](https://mypy-lang.org/)
 [![uv](https://img.shields.io/badge/deps-uv-DE5FE9?logo=uv&logoColor=white)](https://docs.astral.sh/uv/)
-[![Tests](https://img.shields.io/badge/tests-362%20passing-brightgreen)](../tests/)
+[![Tests](https://img.shields.io/badge/tests-428%20passing-brightgreen)](../tests/)
 
 [Instalar e usar](../README.md) · [Arquitetura](#arquitetura) · [Segurança](#segredos-tirando-a-senha-do-texto-puro)
 
@@ -87,6 +87,7 @@ src/mfit2keep/
 └── cli.py              # Typer + Rich
 
 src/frontend/           # a interface do painel — HTML, CSS e JS, sem build
+├── favicon.svg
 ├── index.html
 ├── style.css
 └── app.js
@@ -334,7 +335,7 @@ vira o `muscle_group` do modelo.
 ## Desenvolvimento
 
 ```bash
-pytest                            # 362 testes
+pytest                            # 428 testes
 ruff check src tests
 ruff format src tests
 mypy --platform linux             # o código tem caminho por sistema:
