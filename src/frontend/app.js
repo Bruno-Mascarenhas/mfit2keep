@@ -3,14 +3,35 @@
 
 // O token vem na URL e sobe em cabeçalho customizado. Uma página maliciosa até
 // consegue fazer POST em localhost, mas não lê a URL nem manda esse cabeçalho.
-const TOKEN = new URLSearchParams(location.search).get("t") || "";
+const TOKEN_KEY = "mfit2keep_token";
+function lerToken() {
+  const params = new URLSearchParams(location.search);
+  const daUrl = params.get("t");
+  if (daUrl) {
+    try {
+      sessionStorage.setItem(TOKEN_KEY, daUrl);
+    } catch {
+      // sessionStorage pode estar indisponível; o token fica só em memória.
+    }
+    history.replaceState(null, "", location.pathname);
+    return daUrl;
+  }
+  try {
+    return sessionStorage.getItem(TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+const TOKEN = lerToken();
 
 const $ = (id) => document.getElementById(id);
 
 async function chamar(rota, corpo) {
+  const headers = { "X-Token": TOKEN };
+  if (corpo !== undefined) headers["Content-Type"] = "application/json";
   const resposta = await fetch(rota, {
     method: corpo === undefined ? "GET" : "POST",
-    headers: { "X-Token": TOKEN, "Content-Type": "application/json" },
+    headers,
     body: corpo === undefined ? undefined : JSON.stringify(corpo),
   });
   const dados = await resposta.json().catch(() => ({ erro: "Resposta inesperada." }));
@@ -83,7 +104,7 @@ function pintarEstado(estado) {
 }
 
 $("salvar").addEventListener("click", async (evento) => {
-  const estado = await comEstado(evento.target, "estado-conta", "salvo", () =>
+  const estado = await comEstado(evento.currentTarget, "estado-conta", "salvo", () =>
     chamar("/api/config", {
       mfit_email: $("mfit_email").value,
       mfit_password: $("mfit_password").value,
@@ -97,7 +118,7 @@ $("salvar").addEventListener("click", async (evento) => {
 });
 
 $("conectar").addEventListener("click", async (evento) => {
-  const estado = await comEstado(evento.target, "estado-keep", "conectado!", () =>
+  const estado = await comEstado(evento.currentTarget, "estado-keep", "conectado!", () =>
     chamar("/api/keep-login", {
       oauth_token: $("oauth_token").value,
       google_email: $("google_email").value,
@@ -110,7 +131,7 @@ $("conectar").addEventListener("click", async (evento) => {
 });
 
 $("proteger").addEventListener("click", async (evento) => {
-  const estado = await comEstado(evento.target, "estado-proteger", "protegida", () =>
+  const estado = await comEstado(evento.currentTarget, "estado-proteger", "protegida", () =>
     chamar("/api/proteger", {}),
   );
   if (estado) pintarEstado(estado);
@@ -147,7 +168,9 @@ const estilo = opcao("styles");
 const repeticoes = opcao("reps");
 
 $("buscar").addEventListener("click", async (evento) => {
-  const dados = await comEstado(evento.target, "estado-sync", "", () => chamar("/api/rotinas", {}));
+  const dados = await comEstado(evento.currentTarget, "estado-sync", "", () =>
+    chamar("/api/rotinas", {}),
+  );
   if (!dados) return;
 
   const seletor = $("rotina");
@@ -169,7 +192,7 @@ $("buscar").addEventListener("click", async (evento) => {
 });
 
 $("sincronizar").addEventListener("click", async (evento) => {
-  const dados = await comEstado(evento.target, "estado-sync", "pronto!", () =>
+  const dados = await comEstado(evento.currentTarget, "estado-sync", "pronto!", () =>
     chamar("/api/sync", {
       routine_id: $("rotina").value,
       destino: "keep",
@@ -184,11 +207,11 @@ $("sincronizar").addEventListener("click", async (evento) => {
   for (const nota of dados.notas) {
     const linha = corpo.insertRow();
     const titulo = linha.insertCell();
-    if (nota.onde.startsWith("http")) {
+    if (nota.onde.startsWith("https://") || nota.onde.startsWith("http://")) {
       const link = document.createElement("a");
       link.href = nota.onde;
       link.target = "_blank";
-      link.rel = "noopener";
+      link.rel = "noopener noreferrer";
       link.textContent = nota.titulo;
       titulo.append(link);
     } else {
@@ -200,8 +223,9 @@ $("sincronizar").addEventListener("click", async (evento) => {
   $("passo-sync").classList.add("pronto");
 });
 
+let copiaTimer;
 $("copiar-endereco").addEventListener("click", async (evento) => {
-  const botao = evento.target;
+  const botao = evento.currentTarget;
   const endereco = $("endereco-google").textContent.trim();
   try {
     await navigator.clipboard.writeText(endereco);
@@ -212,7 +236,8 @@ $("copiar-endereco").addEventListener("click", async (evento) => {
     getSelection()?.selectAllChildren($("endereco-google"));
     botao.textContent = "Selecionei — copie com Ctrl+C";
   }
-  setTimeout(() => (botao.textContent = "Copiar endereço"), 4000);
+  clearTimeout(copiaTimer);
+  copiaTimer = setTimeout(() => (botao.textContent = "Copiar endereço"), 4000);
 });
 
 chamar("/api/estado")

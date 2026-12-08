@@ -8,9 +8,10 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import keyring
 import pytest
 
-from mfit2keep import keep_auth, secrets_store, web
+from mfit2keep import config, keep_auth, secrets_store, web
 from mfit2keep.config import ConfigError
 from mfit2keep.models import Exercise, Workout
 from mfit2keep.render import RenderOptions, RepsMode, TitleStyle, note_title, watch_reps
@@ -23,6 +24,10 @@ def painel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[st
     """Sobe o servidor numa porta livre e devolve (url_base, token)."""
     monkeypatch.setenv("MFIT2KEEP_ENV_FILE", str(tmp_path / ".env"))
     monkeypatch.setenv("MFIT2KEEP_STATE_DIR", str(tmp_path / "estado"))
+    store: dict[tuple[str, str], str] = {}
+    monkeypatch.setattr(keyring, "get_password", lambda s, u: store.get((s, u)))
+    monkeypatch.setattr(keyring, "set_password", lambda s, u, p: store.__setitem__((s, u), p))
+    monkeypatch.setattr(keyring, "delete_password", lambda s, u: store.pop((s, u), None))
 
     servidor, url = web.build_server(0)
     base, token = url.split("/?t=")
@@ -418,3 +423,139 @@ def test_sync_refuses_an_option_that_is_not_in_the_menu(painel: tuple[str, str])
     assert status == 400
     assert "arco-iris" in corpo["erro"]
     assert "musculos" in corpo["erro"]
+
+
+def test_config_rejects_newline_injection(painel: tuple[str, str], tmp_path: Path) -> None:
+    base, token = painel
+
+    status, corpo = pedir(
+        base,
+        "/api/config",
+        token,
+        {"mfit_email": "eu@x.com", "mfit_password": "ok\nMFIT_TOKEN=injetado"},
+    )
+
+    assert status == 400
+    assert "quebra de linha" in corpo["erro"]
+    assert not (tmp_path / ".env").exists()
+
+
+def test_config_round_trips_special_characters_in_password(painel: tuple[str, str]) -> None:
+    base, token = painel
+    senha = 's#nha "forte" ${USER}'
+
+    status, _ = pedir(
+        base,
+        "/api/config",
+        token,
+        {"mfit_email": "eu@x.com", "mfit_password": senha},
+    )
+
+    assert status == 200
+    assert config.load_settings().password == senha
+
+
+def test_changing_encrypted_password_never_writes_plaintext(
+    painel: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base, token = painel
+    monkeypatch.setattr(secrets_store, "cipher_available", lambda: True)
+    monkeypatch.setattr(secrets_store, "encrypt", lambda _chave, valor: f"cifrado:{valor}")
+    pedir(base, "/api/config", token, {"mfit_email": "eu@x.com", "mfit_password": "velha"})
+    pedir(base, "/api/proteger", token, {})
+
+    gravacoes: list[list[str]] = []
+    original = config.replace_env_vars
+
+    def espionar(linhas: list[str]) -> Path:
+        gravacoes.append(list(linhas))
+        return original(linhas)
+
+    monkeypatch.setattr(web, "replace_env_vars", espionar)
+
+    status, corpo = pedir(base, "/api/config", token, {"mfit_password": "nova"})
+
+    assert status == 200
+    assert corpo["senha_cifrada"] is True
+    assert all("MFIT_PASSWORD=" not in linha for lote in gravacoes for linha in lote)
+
+
+@pytest.mark.parametrize("raw_body", ["[]", "null", "123"])
+def test_non_object_json_body_returns_400(painel: tuple[str, str], raw_body: str) -> None:
+    base, token = painel
+    req = urllib.request.Request(
+        base + "/api/config",
+        data=raw_body.encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Token": token},
+    )
+
+    with pytest.raises(urllib.error.HTTPError) as info:
+        urllib.request.urlopen(req, timeout=10)
+
+    assert info.value.code == 400
+    info.value.close()
+
+
+def test_oversized_body_is_rejected_with_413(painel: tuple[str, str]) -> None:
+    base, token = painel
+    grande = json.dumps({"mfit_email": "a" * (web.MAX_BODY_BYTES + 100)}).encode("utf-8")
+    req = urllib.request.Request(
+        base + "/api/config",
+        data=grande,
+        headers={"Content-Type": "application/json", "X-Token": token},
+    )
+
+    with pytest.raises(urllib.error.HTTPError) as info:
+        urllib.request.urlopen(req, timeout=10)
+
+    assert info.value.code == 413
+    assert json.loads(info.value.read())["erro"] == "Corpo grande demais."
+    info.value.close()
+
+
+def test_negative_content_length_returns_400(painel: tuple[str, str]) -> None:
+    base, token = painel
+    req = urllib.request.Request(
+        base + "/api/config",
+        data=b'{"mfit_email":"eu@x.com"}',
+        headers={"Content-Type": "application/json", "X-Token": token, "Content-Length": "-1"},
+    )
+
+    with pytest.raises(urllib.error.HTTPError) as info:
+        urllib.request.urlopen(req, timeout=10)
+
+    assert info.value.code == 400
+    assert json.loads(info.value.read())["erro"] == "Corpo inválido."
+    info.value.close()
+
+
+def test_foreign_host_header_is_blocked_against_dns_rebinding(painel: tuple[str, str]) -> None:
+    base, token = painel
+    req = urllib.request.Request(
+        base + "/api/estado",
+        headers={"X-Token": token, "Host": "evil.example:8080"},
+    )
+
+    with pytest.raises(urllib.error.HTTPError) as info:
+        urllib.request.urlopen(req, timeout=10)
+
+    assert info.value.code == 403
+    info.value.close()
+
+
+def test_responses_carry_security_headers(painel: tuple[str, str]) -> None:
+    base, _ = painel
+
+    with urllib.request.urlopen(base + "/", timeout=10) as resposta:
+        assert resposta.headers["X-Content-Type-Options"] == "nosniff"
+        assert resposta.headers["Referrer-Policy"] == "no-referrer"
+        assert "frame-ancestors 'none'" in resposta.headers["Content-Security-Policy"]
+
+
+def test_sync_refuses_invalid_destination(painel: tuple[str, str]) -> None:
+    base, token = painel
+
+    status, corpo = pedir(base, "/api/sync", token, {"routine_id": "1", "destino": "desconhecido"})
+
+    assert status == 400
+    assert "desconhecido" in corpo["erro"]

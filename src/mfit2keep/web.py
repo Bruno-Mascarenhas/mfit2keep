@@ -27,16 +27,22 @@ from pathlib import Path
 from typing import Any
 
 from mfit2keep import keep_auth, secrets_store
-from mfit2keep.config import ConfigError, env_file, load_settings, replace_env_vars
+from mfit2keep.config import ConfigError, env_file, format_env_line, load_settings, replace_env_vars
 from mfit2keep.destinations.base import NoteDestination, NoteResult
 from mfit2keep.destinations.local import LocalMarkdownDestination
 from mfit2keep.errors import EXPECTED_ERRORS, expected_from
 from mfit2keep.keep_auth import KeepAuthError
 from mfit2keep.render import RenderOptions, RepsMode, TitleStyle, routine_to_notes
-from mfit2keep.secure_io import write_secret
 from mfit2keep.sources.mfit import MfitSource
 
 HOST = "127.0.0.1"
+MAX_BODY_BYTES = 64 * 1024
+
+
+class _Destino(StrEnum):
+    LOCAL = "local"
+    KEEP = "keep"
+
 
 #: Tipo dos arquivos servidos; o resto é recusado.
 CONTENT_TYPES = {
@@ -81,56 +87,60 @@ def read_state() -> dict[str, Any]:
     }
 
 
+def _texto(payload: dict[str, Any], chave: str, *, aceitar_int: bool = False) -> str:
+    valor = payload.get(chave)
+    if valor is None:
+        return ""
+    if isinstance(valor, bool) or not (
+        isinstance(valor, str) or (aceitar_int and isinstance(valor, int))
+    ):
+        raise ConfigError(f"Valor inválido para '{chave}'.")
+    return str(valor).strip()
+
+
 def save_config(payload: dict[str, Any]) -> dict[str, Any]:
     """Grava o ``.env`` preservando o que o usuário não mexeu."""
-    senha_nova = str(payload.get("mfit_password") or "").strip()
+    mfit_email = _texto(payload, "mfit_email")
+    senha_nova = _texto(payload, "mfit_password")
+    google_email = _texto(payload, "google_email")
+
     linhas: list[str] = []
-    for variavel, valor in (
-        ("MFIT_EMAIL", payload.get("mfit_email")),
-        ("MFIT_PASSWORD", senha_nova),
-        ("GOOGLE_EMAIL", payload.get("google_email")),
-    ):
-        texto = str(valor or "").strip()
-        if texto:
-            linhas.append(f"{variavel}={texto}")
+    if mfit_email:
+        linhas.append(format_env_line("MFIT_EMAIL", mfit_email))
+    if google_email:
+        linhas.append(format_env_line("GOOGLE_EMAIL", google_email))
+
+    # Gravar a senha em texto puro invalida a versão cifrada (é o que faz a
+    # troca de senha ter efeito). Quando já estava protegida, a troca já vai
+    # cifrada para o disco sempre que possível.
+    estava_cifrada = bool(load_settings().password_enc)
+    aviso: dict[str, Any] = {}
+    if senha_nova:
+        if estava_cifrada and secrets_store.cipher_available():
+            blob = secrets_store.encrypt("mfit_password", senha_nova)
+            linhas.append(format_env_line("MFIT_PASSWORD_ENC", blob))
+            aviso = {"mensagem": "Salvo, e a senha nova já foi protegida."}
+        else:
+            linhas.append(format_env_line("MFIT_PASSWORD", senha_nova))
+            if estava_cifrada:
+                aviso = {
+                    "mensagem": "Salvo. Atenção: a senha voltou a ficar em texto puro no .env — "
+                    f"não há cifragem local aqui ({secrets_store.cipher_name()}).",
+                }
 
     if not linhas:
         raise ConfigError("Nada para salvar.")
 
-    # Gravar a senha em texto puro invalida a versão cifrada (é o que faz a
-    # troca de senha ter efeito). Quem já tinha protegido não pode descobrir
-    # sozinho que voltou ao texto puro.
-    estava_cifrada = bool(load_settings().password_enc)
-
-    caminho = env_file()
-    if not caminho.exists():
-        # Primeiro uso: o arquivo nasce restrito, não vazio e frouxo.
-        write_secret(caminho, "")
     replace_env_vars(linhas)
-
-    if not (senha_nova and estava_cifrada):
-        return read_state()
-    return {**_reproteger(senha_nova), **read_state()}
-
-
-def _reproteger(senha: str) -> dict[str, Any]:
-    """Recifra a senha recém-trocada, ou diz que ela ficou exposta."""
-    if not secrets_store.cipher_available():
-        return {
-            "mensagem": "Salvo. Atenção: a senha voltou a ficar em texto puro no .env — "
-            f"não há cifragem local aqui ({secrets_store.cipher_name()}).",
-        }
-    # Só a senha: cifrar todo o MANAGED mexeria também no master token.
-    replace_env_vars([f"MFIT_PASSWORD_ENC={secrets_store.encrypt('mfit_password', senha)}"])
-    return {"mensagem": "Salvo, e a senha nova já foi protegida."}
+    return {**aviso, **read_state()}
 
 
 def exchange_keep_token(payload: dict[str, Any]) -> dict[str, Any]:
-    cookie = str(payload.get("oauth_token") or "").strip()
+    cookie = _texto(payload, "oauth_token")
     if not cookie:
         raise KeepAuthError("Cole o valor do cookie oauth_token.")
 
-    email = str(payload.get("google_email") or "").strip() or load_settings().google_email
+    email = _texto(payload, "google_email") or load_settings().google_email
     if not email:
         raise KeepAuthError("Informe a conta Google antes.")
 
@@ -198,7 +208,7 @@ def _escolha[T: StrEnum](payload: dict[str, Any], chave: str, opcoes: type[T], p
     O valor vem de um ``<select>`` nosso, mas a rota é HTTP: aceitar qualquer
     texto faria a nota sair num formato que ninguém escolheu.
     """
-    valor = str(payload.get(chave) or padrao.value)
+    valor = _texto(payload, chave) or padrao.value
     try:
         return opcoes(valor)
     except ValueError:
@@ -215,15 +225,15 @@ def _render_options(payload: dict[str, Any]) -> RenderOptions:
 
 
 def run_sync(payload: dict[str, Any]) -> dict[str, Any]:
-    rotina = str(payload.get("routine_id") or "").strip()
+    rotina = _texto(payload, "routine_id", aceitar_int=True)
     if not rotina:
         raise ConfigError("Escolha uma rotina.")
-    destino = str(payload.get("destino") or "keep")
+    destino = _escolha(payload, "destino", _Destino, _Destino.KEEP)
     opcoes = _render_options(payload)
 
     estado = read_state()
     _exigir("Preencha o passo 1 (e-mail e senha do MFIT) e clique em Salvar.", estado, "tem_senha")
-    if destino == "keep":
+    if destino is _Destino.KEEP:
         _exigir(
             "Faça o passo 2 (Liberar o Google Keep) antes de criar as notas.",
             estado,
@@ -246,8 +256,8 @@ def run_sync(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _destination(destino: str) -> NoteDestination:
-    if destino == "keep":
+def _destination(destino: _Destino) -> NoteDestination:
+    if destino is _Destino.KEEP:
         from mfit2keep.destinations.keep import KeepDestination
 
         return KeepDestination(keep_auth.load(load_settings()))
@@ -271,6 +281,7 @@ class Handler(BaseHTTPRequestHandler):
     """Serve a página e as ações. Instanciado pelo servidor a cada conexão."""
 
     token: str = ""
+    allowed_hosts: frozenset[str] = frozenset()
     server_version = "mfit2keep"
     sys_version = ""
 
@@ -285,6 +296,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         # A página não embute nada de fora e não deve ser embutida por ninguém.
         self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
@@ -298,9 +312,19 @@ class Handler(BaseHTTPRequestHandler):
         enviado = self.headers.get("X-Token", "")
         return secrets.compare_digest(enviado, self.token)
 
+    def _valid_host(self) -> bool:
+        """Bloqueia DNS rebinding aceitando só loopback no cabeçalho Host."""
+        host = self.headers.get("Host")
+        if not host or not self.allowed_hosts:
+            return True
+        return host.strip().lower() in self.allowed_hosts
+
     # ---------------------------------------------------------------- rotas
 
     def do_GET(self) -> None:
+        if not self._valid_host():
+            self._send_json(HTTPStatus.FORBIDDEN, {"erro": "Host inválido."})
+            return
         caminho = self.path.split("?", 1)[0]
         if caminho in ("/", "/index.html"):
             self._serve_file("index.html")
@@ -308,13 +332,19 @@ class Handler(BaseHTTPRequestHandler):
             if not self._authorized():
                 self._send_json(HTTPStatus.FORBIDDEN, {"erro": "Token inválido."})
                 return
-            self._send_json(HTTPStatus.OK, read_state())
+            try:
+                self._send_json(HTTPStatus.OK, read_state())
+            except EXPECTED_ERRORS as erro:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"erro": str(erro)})
         elif caminho.startswith("/static/"):
             self._serve_file(caminho.removeprefix("/static/"))
         else:
             self._send_json(HTTPStatus.NOT_FOUND, {"erro": "Não encontrado."})
 
     def do_POST(self) -> None:
+        if not self._valid_host():
+            self._send_json(HTTPStatus.FORBIDDEN, {"erro": "Host inválido."})
+            return
         caminho = self.path.split("?", 1)[0]
         acao = ACTIONS.get(caminho)
         if acao is None:
@@ -326,8 +356,22 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             tamanho = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"erro": "Corpo inválido."})
+            return
+        if tamanho < 0:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"erro": "Corpo inválido."})
+            return
+        if tamanho > MAX_BODY_BYTES:
+            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"erro": "Corpo grande demais."})
+            return
+
+        try:
             payload = json.loads(self.rfile.read(tamanho) or b"{}")
         except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"erro": "Corpo inválido."})
+            return
+        if not isinstance(payload, dict):
             self._send_json(HTTPStatus.BAD_REQUEST, {"erro": "Corpo inválido."})
             return
 
@@ -344,9 +388,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"erro": str(previsto)})
 
     def _serve_file(self, nome: str) -> None:
-        caminho = (frontend_dir() / nome).resolve()
+        try:
+            raiz = frontend_dir().resolve()
+            caminho = (raiz / nome).resolve()
+            existe = caminho.is_file()
+        except OSError:
+            self._send_json(HTTPStatus.NOT_FOUND, {"erro": "Não encontrado."})
+            return
         # Impede subir de diretório com "../".
-        if not caminho.is_file() or frontend_dir().resolve() not in caminho.parents:
+        if not existe or raiz not in caminho.parents:
             self._send_json(HTTPStatus.NOT_FOUND, {"erro": "Não encontrado."})
             return
         tipo = CONTENT_TYPES.get(caminho.suffix)
@@ -369,18 +419,26 @@ def build_server(port: int = 0) -> tuple[ThreadingHTTPServer, str]:
 
     BoundHandler.token = token
     servidor = ThreadingHTTPServer((HOST, port), BoundHandler)
+    servidor.daemon_threads = True
     porta = servidor.server_address[1]
+    BoundHandler.allowed_hosts = frozenset(
+        {HOST, f"{HOST}:{porta}", "localhost", f"localhost:{porta}"}
+    )
     return servidor, f"http://{HOST}:{porta}/?t={token}"
 
 
 def serve(port: int = 0, *, open_browser: bool = True) -> str:
     """Sobe o painel e devolve a URL. Bloqueia até Ctrl+C."""
     servidor, url = build_server(port)
+    timer: threading.Timer | None = None
     if open_browser:
         # Timer para o navegador só abrir depois que o servidor já aceita.
-        threading.Timer(0.4, webbrowser.open, args=(url,)).start()
+        timer = threading.Timer(0.4, webbrowser.open, args=(url,))
+        timer.start()
     try:
         servidor.serve_forever()
     finally:
+        if timer is not None:
+            timer.cancel()
         servidor.server_close()
     return url
