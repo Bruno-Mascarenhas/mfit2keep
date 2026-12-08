@@ -127,11 +127,6 @@ module = "mfit2keep.sources.mfit_parser"
 disallow_any_explicit = false
 
 [[tool.mypy.overrides]]
-# Só carrega em Windows; no CI ele é checado com `mypy --platform win32`.
-module = "mfit2keep._dpapi"
-ignore_errors = true
-
-[[tool.mypy.overrides]]
 # Nenhuma das três publica py.typed, ainda que o gkeepapi seja anotado.
 module = ["gkeepapi.*", "gpsoauth.*", "keyring.*"]
 ignore_missing_imports = true
