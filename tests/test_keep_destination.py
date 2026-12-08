@@ -12,13 +12,19 @@ from typing import Any
 
 import gkeepapi
 import pytest
-from gkeepapi.exception import ResyncRequiredException
+import requests
+from gkeepapi.exception import (
+    APIException,
+    LoginException,
+    ResyncRequiredException,
+    SyncException,
+)
 
 from mfit2keep import secure_io
 from mfit2keep.destinations import keep as keep_module
-from mfit2keep.destinations.base import MARKER, Action
-from mfit2keep.destinations.keep import KeepDestination
-from mfit2keep.keep_auth import KeepCredentials
+from mfit2keep.destinations.base import MARKER, Action, DestinationError
+from mfit2keep.destinations.keep import KeepDestination, KeepError
+from mfit2keep.keep_auth import KeepAuthError, KeepCredentials
 from mfit2keep.models import ChecklistItem, ChecklistNote
 
 
@@ -630,3 +636,96 @@ async def test_upsert_after_purge_records_the_new_link(credentials: KeepCredenti
     saved = json.loads(keep_module.NOTE_MAP.read_text(encoding="utf-8"))
     alive = next(node for node in client.all() if not node.trashed)
     assert saved == {"mfit:1": alive.id}
+
+
+async def test_login_exception_becomes_keep_auth_error(credentials: KeepCredentials) -> None:
+    class FailingAuthKeep(OfflineKeep):
+        def authenticate(self, *_args: object, **_kwargs: object) -> None:
+            raise LoginException("BadAuthentication")
+
+    destination = KeepDestination(credentials)
+    destination._client = FailingAuthKeep()
+
+    with pytest.raises(KeepAuthError, match="keep-login"):
+        await destination.upsert_all([note("1. Supino")])
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        SyncException("erro de sync"),
+        APIException(503, "indisponível"),
+        requests.ConnectionError("sem rede"),
+    ],
+)
+async def test_keep_api_and_network_errors_become_keep_error(
+    credentials: KeepCredentials, error: Exception
+) -> None:
+    class FailingSyncKeep(OfflineKeep):
+        def sync(self, resync: bool = False) -> None:
+            raise error
+
+    destination = KeepDestination(credentials, client=FailingSyncKeep())
+
+    with pytest.raises(KeepError) as info:
+        await destination.upsert_all([note("1. Supino")])
+
+    assert isinstance(info.value, DestinationError)
+
+
+async def test_manually_archived_note_is_recreated(credentials: KeepCredentials) -> None:
+    client = OfflineKeep()
+    destination = KeepDestination(credentials, client=client)
+    await destination.upsert_all([note("1. Supino")])
+
+    next(iter(client.all())).archived = True
+    [result] = await destination.upsert_all([note("1. Supino")])
+
+    assert result.action is Action.CREATED
+    assert len([n for n in client.all() if not n.archived and not n.trashed]) == 1
+
+
+async def test_purge_archive_twice_is_idempotent(credentials: KeepCredentials) -> None:
+    client = OfflineKeep()
+    destination = KeepDestination(credentials, client=client)
+    await destination.upsert_all([note("1. Supino")])
+    await destination.purge(archive=True)
+
+    second = await destination.purge(archive=True)
+
+    assert second == []
+    assert [node.dirty for node in client.all()] == [False]
+
+
+async def test_prechecked_items_are_preserved_on_create_and_update(
+    credentials: KeepCredentials,
+) -> None:
+    client = OfflineKeep()
+    destination = KeepDestination(credentials, client=client)
+
+    await destination.upsert_all(
+        [
+            ChecklistNote(
+                title="A",
+                items=[ChecklistItem("1. Supino", checked=True), ChecklistItem("2. Crucifixo")],
+                external_id="mfit:1",
+            )
+        ]
+    )
+    created = next(iter(client.all()))
+    assert [item.checked for item in created.items] == [True, False]
+
+    [updated] = await destination.upsert_all(
+        [
+            ChecklistNote(
+                title="A",
+                items=[
+                    ChecklistItem("1. Supino", checked=False),
+                    ChecklistItem("2. Crucifixo", checked=True),
+                ],
+                external_id="mfit:1",
+            )
+        ]
+    )
+    assert updated.action is Action.UPDATED
+    assert [item.checked for item in created.items] == [True, True]

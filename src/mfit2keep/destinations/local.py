@@ -9,7 +9,13 @@ import hashlib
 import re
 from pathlib import Path
 
-from mfit2keep.destinations.base import MARKER, Action, NoteDestination, NoteResult
+from mfit2keep.destinations.base import (
+    MARKER,
+    Action,
+    DestinationError,
+    NoteDestination,
+    NoteResult,
+)
 from mfit2keep.matching import CheckedState
 from mfit2keep.models import ChecklistNote
 
@@ -22,7 +28,7 @@ _STAMP_PATTERN = re.compile(rf"<!--\s*{re.escape(MARKER)}:")
 _CHECKBOX = re.compile(r"^\s*-\s*\[(?P<mark>[ xX])\]\s*(?P<text>.+)$", re.MULTILINE)
 
 
-class LocalDestinationError(RuntimeError):
+class LocalDestinationError(DestinationError):
     """O destino local não pode continuar sem arriscar arquivo do usuário."""
 
 

@@ -25,14 +25,26 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import gkeepapi
-from gkeepapi.exception import ResyncRequiredException
+import requests
+from gkeepapi.exception import (
+    APIException,
+    KeepException,
+    LoginException,
+    ResyncRequiredException,
+)
 from gkeepapi.node import List as KeepList
 
 from mfit2keep.config import STATE_DIR, state_dir
-from mfit2keep.destinations.base import MARKER, Action, NoteDestination, NoteResult
-from mfit2keep.keep_auth import KeepCredentials
+from mfit2keep.destinations.base import (
+    MARKER,
+    Action,
+    DestinationError,
+    NoteDestination,
+    NoteResult,
+)
+from mfit2keep.keep_auth import KeepAuthError, KeepCredentials
 from mfit2keep.matching import CheckedState
-from mfit2keep.models import ChecklistNote
+from mfit2keep.models import ChecklistItem, ChecklistNote
 from mfit2keep.secure_io import exclusive_lock, read_secret_json, write_secret_json
 
 _DEFAULT_NOTE_MAP = STATE_DIR / "keep_notes.json"
@@ -40,6 +52,10 @@ _DEFAULT_STATE_CACHE = STATE_DIR / "keep_state.json"
 NOTE_MAP = _DEFAULT_NOTE_MAP
 STATE_CACHE = _DEFAULT_STATE_CACHE
 NOTE_URL = "https://keep.google.com/#NOTE/{}"
+
+
+class KeepError(DestinationError):
+    """Falha ao comunicar com o Google Keep."""
 
 
 def _note_map_path() -> Path:
@@ -103,28 +119,31 @@ class KeepDestination(NoteDestination):
     async def _keep(self) -> KeepClient:
         if self._client is None:
             self._client = gkeepapi.Keep()
+        client = self._client
         if not self._authenticated:
-            await asyncio.to_thread(self._authenticate)
+            await asyncio.to_thread(self._authenticate, client)
             self._authenticated = True
-        return self._client
+        return client
 
-    def _authenticate(self) -> None:
-        assert self._client is not None
-        try:
-            # O estado em cache evita rebaixar a conta inteira a cada execução.
-            self._client.authenticate(
-                self._credentials.email,
-                self._credentials.master_token,
-                state=read_secret_json(_state_cache_path()),
-                device_id=self._credentials.device_id,
-            )
-        except ResyncRequiredException:
-            # O cache envelheceu e o Keep recusa o delta a partir dele. Repetir o
-            # `authenticate` sem `state` não adianta: sem `state` ele nem chama o
-            # `restore`, e a versão velha continua na instância. Só o `resync`
-            # zera essa versão. Ele descarta alterações locais, mas aqui ainda
-            # não existe nenhuma — nada foi escrito antes de autenticar.
-            self._client.sync(resync=True)
+    def _authenticate(self, client: KeepClient) -> None:
+        def _auth_or_resync() -> None:
+            try:
+                # O estado em cache evita rebaixar a conta inteira a cada execução.
+                client.authenticate(
+                    self._credentials.email,
+                    self._credentials.master_token,
+                    state=read_secret_json(_state_cache_path()),
+                    device_id=self._credentials.device_id,
+                )
+            except ResyncRequiredException:
+                # O cache envelheceu e o Keep recusa o delta a partir dele. Repetir o
+                # `authenticate` sem `state` não adianta: sem `state` ele nem chama o
+                # `restore`, e a versão velha continua na instância. Só o `resync`
+                # zera essa versão. Ele descarta alterações locais, mas aqui ainda
+                # não existe nenhuma — nada foi escrito antes de autenticar.
+                client.sync(resync=True)
+
+        _run_keep(_auth_or_resync)
 
     # ---------------------------------------------------------------- upsert
 
@@ -143,7 +162,7 @@ class KeepDestination(NoteDestination):
         """
         keep = await self._keep()
         result = await asyncio.to_thread(work, keep, argument)
-        await asyncio.to_thread(self._flush)
+        await asyncio.to_thread(self._flush, keep)
         return result
 
     def _apply_all(
@@ -164,17 +183,26 @@ class KeepDestination(NoteDestination):
         existing = self._find_existing(keep, note)
 
         if existing is None:
-            created: KeepList = keep.createList(note.title, [(text, False) for text in wanted])
+            created: KeepList = keep.createList(
+                note.title, [(item.text, item.checked) for item in note.items]
+            )
             self._mark(keep, created)
             if note.external_id:
                 self._note_ids[note.external_id] = created.id
             return Action.CREATED, created
 
         self._mark(keep, existing)
-        if [item.text for item in existing.items] == wanted and existing.title == note.title:
+        if (
+            [item.text for item in existing.items] == wanted
+            and existing.title == note.title
+            and not any(
+                item.checked and not cur.checked
+                for item, cur in zip(note.items, existing.items, strict=True)
+            )
+        ):
             return Action.UNCHANGED, existing
 
-        _rewrite_items(existing, note.title, wanted)
+        _rewrite_items(existing, note.title, note.items)
         return Action.UPDATED, existing
 
     @staticmethod
@@ -194,8 +222,8 @@ class KeepDestination(NoteDestination):
             return None
 
         node = keep.get(node_id)
-        # Nota apagada na mão: esquecemos o vínculo e criamos outra.
-        if node is None or node.trashed or node.deleted:
+        # Nota apagada ou arquivada na mão: esquecemos o vínculo e criamos outra.
+        if node is None or node.trashed or node.deleted or node.archived:
             return None
         if not isinstance(node, KeepList):
             return None
@@ -222,6 +250,8 @@ class KeepDestination(NoteDestination):
         results: list[NoteResult] = []
         # O filtro por label é a garantia: nota sem o label nunca entra na lista.
         for node in list(keep.find(labels=[label.id], trashed=False)):
+            if archive and node.archived:
+                continue
             if archive:
                 node.archived = True
                 action = Action.ARCHIVED
@@ -242,19 +272,21 @@ class KeepDestination(NoteDestination):
                 # Registrado à parte para que a fusão com o disco não o traga de volta.
                 self._forgotten.add(external_id)
 
-    def _flush(self) -> None:
-        assert self._client is not None
+    def _flush(self, client: KeepClient) -> None:
         # O sync vem primeiro: se ele falhar, o mapa não pode registrar um
         # vínculo para uma nota que nunca chegou ao Keep.
-        self._client.sync()
+        _run_keep(client.sync)
 
         # O mapa é insubstituível — perdê-lo faz a execução seguinte criar
         # notas duplicadas. O cache de estado tem centenas de KB e é o que
         # estoura primeiro com disco cheio, então vai depois e é best-effort:
         # ele se regenera sozinho no próximo authenticate.
-        self._persist_note_map()
+        try:
+            self._persist_note_map()
+        except OSError as error:
+            raise KeepError(f"Não foi possível salvar o mapa de notas: {error}") from error
         with contextlib.suppress(OSError):
-            write_secret_json(_state_cache_path(), self._client.dump())
+            write_secret_json(_state_cache_path(), client.dump())
 
     def _persist_note_map(self) -> None:
         """Funde com o que estiver em disco, sob trava entre processos.
@@ -274,6 +306,18 @@ class KeepDestination(NoteDestination):
             # Só depois de gravar: falha de escrita não pode perder o registro
             # de que estas notas foram removidas.
             self._forgotten.clear()
+
+
+def _run_keep(operation: Callable[[], None]) -> None:
+    try:
+        operation()
+    except LoginException as error:
+        raise KeepAuthError(
+            "O Google recusou o login no Keep. Refaça `mfit2keep keep-login` "
+            "(ou o passo 2 no painel)."
+        ) from error
+    except (KeepException, APIException, requests.RequestException) as error:
+        raise KeepError(f"Falha ao conectar ao Google Keep: {error}") from error
 
 
 def _moved(action: Action, node: KeepList, reordered: set[str]) -> bool:
@@ -336,11 +380,11 @@ def _anchor(nodes: list[KeepList], account: Iterable[Any]) -> int:
 
 
 def _in_the_list(node: Any) -> bool:
-    """Nota arquivada ou na lixeira não disputa espaço na tela."""
-    return not node.archived and not node.trashed
+    """Nota arquivada, apagada ou na lixeira não disputa espaço na tela."""
+    return not node.archived and not node.trashed and not node.deleted
 
 
-def _rewrite_items(node: KeepList, title: str, wanted: list[str]) -> None:
+def _rewrite_items(node: KeepList, title: str, wanted: list[ChecklistItem]) -> None:
     """Reescreve a lista preservando o que já estava marcado.
 
     O casamento é por :func:`item_key` (o nome do exercício), não pela linha
@@ -356,8 +400,9 @@ def _rewrite_items(node: KeepList, title: str, wanted: list[str]) -> None:
         item.delete()
 
     sort = random.randint(1000000000, 9999999999)
-    for text in wanted:
-        node.add(text, before.take(text), sort)
+    for item in wanted:
+        was_checked = before.take(item.text)
+        node.add(item.text, item.checked or was_checked, sort)
         sort -= KeepList.SORT_DELTA
 
     node.title = title

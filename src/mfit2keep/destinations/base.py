@@ -17,6 +17,10 @@ from mfit2keep.models import ChecklistNote
 MARKER = "mfit2keep"
 
 
+class DestinationError(RuntimeError):
+    """O destino não conseguiu gravar ou consultar as notas."""
+
+
 class Action(StrEnum):
     CREATED = "criada"
     UPDATED = "atualizada"

@@ -6,7 +6,7 @@ novo ser tratado num lado e virar traceback no outro.
 """
 
 from mfit2keep.config import ConfigError
-from mfit2keep.destinations.local import LocalDestinationError
+from mfit2keep.destinations.base import DestinationError
 from mfit2keep.interchange import InterchangeError
 from mfit2keep.keep_auth import KeepAuthError
 from mfit2keep.secrets_store import SecretsError
@@ -18,7 +18,7 @@ EXPECTED_ERRORS = (
     ConfigError,
     MfitError,
     KeepAuthError,
-    LocalDestinationError,
+    DestinationError,
     SourceError,
     InterchangeError,
     SecretsError,
