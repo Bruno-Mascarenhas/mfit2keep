@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import os
 import sys
 from collections.abc import Iterator
@@ -178,3 +179,40 @@ def test_windows_does_not_claim_to_know_the_acl(tmp_path: Path) -> None:
     # Responder False sem olhar a ACL seria dar garantia não verificada;
     # o contrato é justamente não afirmar nada ali.
     assert is_world_readable(alvo) is False
+
+
+def test_concurrent_writes_in_same_process_never_collide(tmp_path: Path) -> None:
+    alvo = tmp_path / "token.json"
+
+    def gravar(indice: int) -> None:
+        write_secret(alvo, f"valor-{indice}")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(gravar, i) for i in range(40)]
+        for future in futures:
+            future.result()
+
+    assert alvo.read_text(encoding="utf-8").startswith("valor-")
+    assert [p.name for p in tmp_path.iterdir()] == ["token.json"]
+
+
+def test_exclusive_lock_does_not_unlock_if_locking_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alvo = tmp_path / "estado.json"
+    unlocked = False
+
+    def fail_lock(_descriptor: int) -> None:
+        raise OSError("deadlock")
+
+    def track_unlock(_descriptor: int) -> None:
+        nonlocal unlocked
+        unlocked = True
+
+    monkeypatch.setattr(secure_io, "_lock", fail_lock)
+    monkeypatch.setattr(secure_io, "_unlock", track_unlock)
+
+    with pytest.raises(OSError, match="deadlock"), exclusive_lock(alvo):
+        pass
+
+    assert not unlocked

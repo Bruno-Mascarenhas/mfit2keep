@@ -15,6 +15,7 @@ perfil do usuário, e é por isso que o Windows ganha o DPAPI em
 
 import json
 import os
+import secrets
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -47,15 +48,21 @@ def write_secret(path: Path, content: str) -> None:
     Cria o diretório pai se faltar, mas **não mexe na permissão de um diretório
     que já existe**: o arquivo nasce restrito, e isso é o que protege o segredo.
     """
-    if not path.parent.exists():
-        path.parent.mkdir(parents=True, mode=SECRET_DIR_MODE)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=SECRET_DIR_MODE)
 
-    # O pid no nome evita colisão entre duas execuções simultâneas.
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    # O pid + sufixo aleatório evita colisão entre threads ou execuções anteriores abortadas.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
     # O modo vai no próprio open: o kernel cria já 0600 (umask só tira bits).
     descriptor = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, SECRET_MODE)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle = os.fdopen(descriptor, "w", encoding="utf-8")
+    except BaseException:
+        os.close(descriptor)
+        tmp.unlink(missing_ok=True)
+        raise
+
+    try:
+        with handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -107,12 +114,15 @@ def exclusive_lock(path: Path) -> Iterator[None]:
     ensure_private_dir(path.parent)
     lock = path.with_suffix(f"{path.suffix}.lock")
     descriptor = os.open(lock, os.O_RDWR | os.O_CREAT, SECRET_MODE)
+    locked = False
     try:
         _lock(descriptor)
+        locked = True
         yield
     finally:
         try:
-            _unlock(descriptor)
+            if locked:
+                _unlock(descriptor)
         finally:
             os.close(descriptor)
 
