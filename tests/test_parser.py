@@ -12,7 +12,7 @@ def test_day_letter_maps_dia_tipo_to_alphabet() -> None:
     assert day_letter(26) == "Z"
 
 
-@pytest.mark.parametrize("value", [0, 27, None, "", "abc"])
+@pytest.mark.parametrize("value", [0, 27, None, "", "abc", True, False])
 def test_day_letter_rejects_out_of_range(value: object) -> None:
     assert day_letter(value) is None
 
@@ -243,3 +243,19 @@ def test_line_break_in_the_name_is_flattened() -> None:
     session = {"id": 1, "nome": "X", "exercs": [group(anonymous)]}
 
     assert parse_session(session).exercises[0].name == "Supino Inclinado"
+
+
+@pytest.mark.parametrize(
+    ("carga", "esperado"),
+    [("0", None), ("0,0", None), ("0.00", None), ("1.2.3", "1.2.3"), ("12,5", "12,5kg")],
+)
+def test_load_handles_comma_zeros_and_non_numeric_values(carga: str, esperado: str | None) -> None:
+    session = {"id": 1, "nome": "X", "exercs": [group(exercise("Supino", serie(carga=carga)))]}
+
+    assert parse_session(session).exercises[0].load == esperado
+
+
+def test_parse_session_falls_back_to_session_day_type() -> None:
+    workout = parse_session({"id": 1, "nome": "Peito", "diaTipo": 3}, day={"id": 1})
+
+    assert workout.letter == "C"

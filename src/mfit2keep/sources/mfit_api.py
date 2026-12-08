@@ -12,6 +12,7 @@ prefixo ``Bearer``. O SPA guarda esse mesmo JWT no cookie ``client_token``.
 """
 
 import asyncio
+import contextlib
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -95,18 +96,29 @@ class MfitClient:
 
     def _store_token(self, token: str) -> None:
         # O JWT do MFIT vale ~400 dias: nasce 0600, sem passar por 0664.
-        write_secret_json(_token_cache(), {"token": token})
+        with contextlib.suppress(OSError):
+            write_secret_json(_token_cache(), {"token": token})
 
     async def _login(self) -> str:
         email, password = self._settings.require_credentials()
-        response = await self._client.post(
-            f"{self._base_url}/auth/client",
-            json={"mail": email, "senha": password},
-        )
+        try:
+            response = await self._client.post(
+                f"{self._base_url}/auth/client",
+                json={"mail": email, "senha": password},
+            )
+        except httpx.TransportError as error:
+            raise MfitError(f"Login falhou: {error}") from error
         if response.status_code >= 400:
             raise MfitError(f"Login falhou ({response.status_code}): {_message(response)}")
 
-        token = response.json().get("token")
+        try:
+            body = response.json()
+        except ValueError as error:
+            raise MfitError("Login retornou resposta inválida da API.") from error
+        if not isinstance(body, dict):
+            raise MfitError("Login retornou resposta inválida da API.")
+
+        token = body.get("token")
         if not isinstance(token, str) or not token:
             raise MfitError("Login não retornou token.")
 
@@ -129,21 +141,26 @@ class MfitClient:
 
     # ---------------------------------------------------------------- requests
 
-    async def _get(self, path: str) -> Json:
+    async def _get(self, path: str, *, params: dict[str, str] | None = None) -> Json:
         """GET autenticado, refazendo o login uma vez se o token expirou."""
         used_token = await self.token()
-        response = await self._authenticated_get(path, used_token)
+        response = await self._authenticated_get(path, used_token, params=params)
 
         if response.status_code in (401, 403):
             # O token vale ~400 dias, mas o professor pode revogar o acesso a qualquer momento.
             await self._forget_token(used_token)
-            response = await self._authenticated_get(path, await self.token())
+            response = await self._authenticated_get(path, await self.token(), params=params)
 
         if response.status_code >= 400:
             raise MfitError(f"GET {path} falhou ({response.status_code}): {_message(response)}")
-        return response.json()
+        try:
+            return response.json()
+        except ValueError as error:
+            raise MfitError(f"GET {path} retornou JSON inválido.") from error
 
-    async def _authenticated_get(self, path: str, token: str) -> httpx.Response:
+    async def _authenticated_get(
+        self, path: str, token: str, *, params: dict[str, str] | None = None
+    ) -> httpx.Response:
         """GET com backoff: falha transitória de rede não pode abortar o sync.
 
         Só reenvia o que é seguro reenviar — GET é idempotente — e só para
@@ -157,6 +174,7 @@ class MfitClient:
             try:
                 response = await self._client.get(
                     f"{self._base_url}{path}",
+                    params=params,
                     headers={"authorization": token},
                 )
             except httpx.TransportError as exc:
@@ -181,11 +199,11 @@ class MfitClient:
 
     async def workout_details(self, routine_id: int | str) -> Json:
         """Rotina: metadados + a lista de dias em ``workouts`` (sem exercícios)."""
-        return await self._get(f"/v2/client/workout/?id={routine_id}")
+        return await self._get("/v2/client/workout/", params={"id": str(routine_id)})
 
     async def workout_session(self, day_id: int | str) -> Json:
         """Um dia de treino com os exercícios e séries em ``exercs``."""
-        return await self._get(f"/v2/client/workout/session?id={day_id}")
+        return await self._get("/v2/client/workout/session", params={"id": str(day_id)})
 
     async def workout_sessions(self, day_ids: list[int | str]) -> dict[str, Json]:
         """Busca vários dias de uma vez — é aqui que o async paga a conta."""

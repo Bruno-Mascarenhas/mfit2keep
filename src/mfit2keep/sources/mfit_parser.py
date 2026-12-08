@@ -16,11 +16,13 @@ Cada item de ``exercs`` é um *grupo*: com mais de um exercício dentro, trata-s
 de série combinada (bi-set, tri-set).
 """
 
+import re
 from typing import Any
 
 from mfit2keep.models import Exercise, Workout
 
 #: ``carga`` vem como "0" quando o professor não prescreveu peso.
+_NUMERIC_LOAD = re.compile(r"^\d+(?:[.,]\d+)?$")
 _EMPTY_LOAD = {"", "0", "0.0", "-"}
 
 #: Uma série vira uma linha (repetições, carga, intervalo); as colunas abaixo
@@ -33,6 +35,8 @@ REST_COLUMN = 2
 
 def _as_whole_number(value: Any) -> str | None:
     """Número inteiro como texto, ou ``None`` se não for número."""
+    if isinstance(value, bool):
+        return None
     try:
         return str(int(value))
     except TypeError, ValueError:
@@ -46,6 +50,8 @@ def _sort_key(value: Any) -> tuple[int, float]:
     o sync inteiro, e a ordem dos dias não vale um comando abortado. O que não
     é número vai para o fim, mantendo a ordem relativa.
     """
+    if isinstance(value, bool):
+        return (1, 0.0)
     try:
         return (0, float(value))
     except TypeError, ValueError:
@@ -54,6 +60,8 @@ def _sort_key(value: Any) -> tuple[int, float]:
 
 def day_letter(dia_tipo: Any) -> str | None:
     """diaTipo 1..26 -> "A".."Z". Fora disso, sem letra."""
+    if isinstance(dia_tipo, bool):
+        return None
     try:
         index = int(dia_tipo)
     except TypeError, ValueError:
@@ -76,9 +84,11 @@ def _clean(value: Any) -> str | None:
 
 def _load(value: Any) -> str | None:
     text = str(value).strip() if value is not None else ""
-    if text.lower() in _EMPTY_LOAD:
+    if not text or text == "-":
         return None
-    return f"{text}kg" if text.replace(",", ".").replace(".", "").isdigit() else text
+    if _NUMERIC_LOAD.match(text):
+        return None if float(text.replace(",", ".")) == 0 else f"{text}kg"
+    return text
 
 
 def _rest(serie: dict[str, Any]) -> str | None:
@@ -182,10 +192,11 @@ def parse_session(session: dict[str, Any], *, day: dict[str, Any] | None = None)
         )
 
     name = _clean(session.get("nome")) or _clean(day.get("nome")) or "Treino"
+    raw_day_type = day.get("diaTipo") if day.get("diaTipo") is not None else session.get("diaTipo")
     return Workout(
         id=str(session.get("id") or day.get("id") or ""),
         name=name,
-        letter=day_letter(day.get("diaTipo") if day else session.get("diaTipo")),
+        letter=day_letter(raw_day_type),
         description=_clean(session.get("obs")) or _clean(day.get("obs")),
         exercises=exercises,
     )

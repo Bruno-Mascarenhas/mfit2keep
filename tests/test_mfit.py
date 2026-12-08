@@ -306,3 +306,58 @@ async def test_expired_token_causes_a_single_relogin_for_the_whole_batch(
     # Os cinco dias levam 401 quase juntos; sem comparar o token recusado, cada
     # um descartaria o que o vizinho renovou e a conta levaria 5 logins.
     assert logins.call_count == 1
+
+
+@respx.mock
+async def test_login_transport_error_becomes_mfit_error(settings: Settings) -> None:
+    respx.post(f"{BASE_URL}/auth/client").mock(side_effect=httpx.ConnectError("sem rede"))
+
+    async with MfitClient(settings) as client:
+        with pytest.raises(MfitError, match="Login falhou"):
+            await client.token()
+
+
+@respx.mock
+async def test_non_json_responses_become_mfit_error(settings: Settings) -> None:
+    respx.post(f"{BASE_URL}/auth/client").mock(
+        return_value=httpx.Response(200, text="<html>manutenção</html>")
+    )
+    async with MfitClient(settings) as client:
+        with pytest.raises(MfitError, match="resposta inválida"):
+            await client.token()
+
+    respx.get(f"{BASE_URL}/v2/client/workout/all").mock(
+        return_value=httpx.Response(200, text="<html>erro</html>")
+    )
+    async with MfitClient(Settings(email=None, password=None, token="jwt")) as client:
+        with pytest.raises(MfitError, match="JSON inválido"):
+            await client.list_workouts()
+
+
+@respx.mock
+async def test_query_params_are_properly_encoded(settings: Settings) -> None:
+    route = respx.get(f"{BASE_URL}/v2/client/workout/").mock(
+        return_value=httpx.Response(200, json={})
+    )
+
+    async with MfitClient(Settings(email=None, password=None, token="jwt")) as client:
+        await client.workout_details("123&admin=1")
+
+    assert route.calls.last.request.url.params["id"] == "123&admin=1"
+    assert list(route.calls.last.request.url.params.keys()) == ["id"]
+
+
+@respx.mock
+async def test_source_handles_null_and_invalid_payloads(settings: Settings) -> None:
+    respx.get(f"{BASE_URL}/v2/client/workout/all").mock(
+        return_value=httpx.Response(200, text="null")
+    )
+    respx.get(url__startswith=f"{BASE_URL}/v2/client/workout/").mock(
+        return_value=httpx.Response(200, json=["invalido"])
+    )
+    async with MfitSource(
+        settings, client=MfitClient(Settings(email=None, password=None, token="jwt"))
+    ) as source:
+        assert await source.list_routines() == []
+        with pytest.raises(MfitError, match="Resposta inesperada"):
+            await source.fetch_workouts("1")

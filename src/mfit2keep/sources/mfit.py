@@ -10,7 +10,7 @@ from typing import Any
 from mfit2keep.config import Settings
 from mfit2keep.models import Workout
 from mfit2keep.sources.base import RoutineSummary, SourceError, WorkoutSource
-from mfit2keep.sources.mfit_api import MfitClient
+from mfit2keep.sources.mfit_api import MfitClient, MfitError
 from mfit2keep.sources.mfit_parser import parse_routine, parse_session
 
 
@@ -22,8 +22,12 @@ class MfitSource(WorkoutSource):
 
     async def list_routines(self) -> list[RoutineSummary]:
         routines = await self._client.list_workouts()
-        if not isinstance(routines, list):
+        if routines is None:
+            return []
+        if isinstance(routines, dict):
             routines = [routines]
+        if not isinstance(routines, list) or not all(isinstance(r, dict) for r in routines):
+            raise MfitError("Resposta inesperada da API do MFIT ao listar rotinas.")
         return [
             RoutineSummary(
                 id=str(routine.get("id", "")),
@@ -38,15 +42,23 @@ class MfitSource(WorkoutSource):
         """Busca a rotina e a sessão de cada dia — os dias vão todos em paralelo."""
         if not routine_id:
             raise SourceError("Informe o ID da rotina (o número na URL do MFIT).")
-        routine: dict[str, Any] = await self._client.workout_details(routine_id)
+        routine = await self._client.workout_details(routine_id)
+        if not isinstance(routine, dict):
+            raise MfitError("Resposta inesperada da API do MFIT para a rotina.")
 
-        days: list[dict[str, Any]] = routine.get("workouts") or []
+        raw_days = routine.get("workouts") or []
+        if not isinstance(raw_days, list):
+            raise MfitError("Resposta inesperada da API do MFIT para os dias da rotina.")
+        days: list[dict[str, Any]] = [day for day in raw_days if isinstance(day, dict)]
         if not days:
             # Treino avulso não tem dias: a própria resposta já é a sessão.
             return [parse_session(routine)]
 
         day_ids = [day["id"] for day in days if day.get("id") is not None]
-        return parse_routine(routine, await self._client.workout_sessions(day_ids))
+        sessions = await self._client.workout_sessions(day_ids)
+        if not all(isinstance(session, dict) for session in sessions.values()):
+            raise MfitError("Resposta inesperada da API do MFIT para uma sessão de treino.")
+        return parse_routine(routine, sessions)
 
     async def aclose(self) -> None:
         await self._client.aclose()
