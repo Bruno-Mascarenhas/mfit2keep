@@ -21,22 +21,34 @@ import asyncio
 import contextlib
 import random
 from collections.abc import Callable, Iterable
+from pathlib import Path
 from typing import Any, Protocol
 
 import gkeepapi
 from gkeepapi.exception import ResyncRequiredException
 from gkeepapi.node import List as KeepList
 
-from mfit2keep.config import STATE_DIR
+from mfit2keep.config import STATE_DIR, state_dir
 from mfit2keep.destinations.base import MARKER, Action, NoteDestination, NoteResult
 from mfit2keep.keep_auth import KeepCredentials
 from mfit2keep.matching import CheckedState
 from mfit2keep.models import ChecklistNote
 from mfit2keep.secure_io import exclusive_lock, read_secret_json, write_secret_json
 
-NOTE_MAP = STATE_DIR / "keep_notes.json"
-STATE_CACHE = STATE_DIR / "keep_state.json"
+_DEFAULT_NOTE_MAP = STATE_DIR / "keep_notes.json"
+_DEFAULT_STATE_CACHE = STATE_DIR / "keep_state.json"
+NOTE_MAP = _DEFAULT_NOTE_MAP
+STATE_CACHE = _DEFAULT_STATE_CACHE
 NOTE_URL = "https://keep.google.com/#NOTE/{}"
+
+
+def _note_map_path() -> Path:
+    return NOTE_MAP if NOTE_MAP != _DEFAULT_NOTE_MAP else state_dir() / "keep_notes.json"
+
+
+def _state_cache_path() -> Path:
+    return STATE_CACHE if STATE_CACHE != _DEFAULT_STATE_CACHE else state_dir() / "keep_state.json"
+
 
 #: Distância entre duas notas vizinhas na ordenação do Keep. É o passo que o
 #: próprio Keep usa quando você arrasta uma nota na tela (2^20).
@@ -103,7 +115,7 @@ class KeepDestination(NoteDestination):
             self._client.authenticate(
                 self._credentials.email,
                 self._credentials.master_token,
-                state=read_secret_json(STATE_CACHE),
+                state=read_secret_json(_state_cache_path()),
                 device_id=self._credentials.device_id,
             )
         except ResyncRequiredException:
@@ -242,7 +254,7 @@ class KeepDestination(NoteDestination):
         # ele se regenera sozinho no próximo authenticate.
         self._persist_note_map()
         with contextlib.suppress(OSError):
-            write_secret_json(STATE_CACHE, self._client.dump())
+            write_secret_json(_state_cache_path(), self._client.dump())
 
     def _persist_note_map(self) -> None:
         """Funde com o que estiver em disco, sob trava entre processos.
@@ -251,12 +263,13 @@ class KeepDestination(NoteDestination):
         vezes) sobrescreveriam o mapa uma da outra, e os vínculos perdidos
         virariam notas duplicadas no Keep.
         """
-        with exclusive_lock(NOTE_MAP):
+        note_map = _note_map_path()
+        with exclusive_lock(note_map):
             merged = _load_note_map()
             merged.update(self._note_ids)
             for external_id in self._forgotten:
                 merged.pop(external_id, None)
-            write_secret_json(NOTE_MAP, merged)
+            write_secret_json(note_map, merged)
             self._note_ids = merged
             # Só depois de gravar: falha de escrita não pode perder o registro
             # de que estas notas foram removidas.
@@ -359,5 +372,5 @@ def _url(node: Any) -> str | None:
 
 
 def _load_note_map() -> dict[str, str]:
-    loaded = read_secret_json(NOTE_MAP) or {}
+    loaded = read_secret_json(_note_map_path()) or {}
     return {str(external_id): str(note_id) for external_id, note_id in loaded.items()}

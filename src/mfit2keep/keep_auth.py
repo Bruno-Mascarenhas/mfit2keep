@@ -24,19 +24,25 @@ import json
 import secrets
 import warnings
 from dataclasses import dataclass
+from pathlib import Path
 
 import keyring
 from keyring.errors import KeyringError
 
 from mfit2keep import secrets_store
-from mfit2keep.config import STATE_DIR, Settings
+from mfit2keep.config import STATE_DIR, Settings, state_dir
 from mfit2keep.secure_io import write_secret
 
 SERVICE = "mfit2keep"
 #: Chave de fallback no keyring, para quando a conta não está no .env.
 DEFAULT_ACCOUNT = "__default__"
+_DEFAULT_TOKEN_FILE = STATE_DIR / "keep_token.json"
 #: Fallback quando não há keyring (servidor headless, container).
-TOKEN_FILE = STATE_DIR / "keep_token.json"
+TOKEN_FILE = _DEFAULT_TOKEN_FILE
+
+
+def _token_file() -> Path:
+    return TOKEN_FILE if TOKEN_FILE != _DEFAULT_TOKEN_FILE else state_dir() / "keep_token.json"
 
 
 class KeepAuthError(RuntimeError):
@@ -123,15 +129,16 @@ def store(credentials: KeepCredentials) -> str:
         # Sem D-Bus (cron, SSH, container) o keyring some e o master token
         # degradaria para texto puro em silêncio — justamente quando ninguém
         # está olhando. O arquivo já nasce 0600, mas o aviso é obrigatório.
-        write_secret(TOKEN_FILE, payload)
+        token_file = _token_file()
+        write_secret(token_file, payload)
         warnings.warn(
-            f"Keyring indisponível: o master token foi gravado em texto puro em {TOKEN_FILE}. "
+            f"Keyring indisponível: o master token foi gravado em texto puro em {token_file}. "
             "Refaça o login numa sessão gráfica, ou use GOOGLE_MASTER_TOKEN_ENC "
             "(`mfit2keep segredos proteger`).",
             KeyringUnavailableWarning,
             stacklevel=2,
         )
-        return str(TOKEN_FILE)
+        return str(token_file)
     return f"keyring ({SERVICE})"
 
 
@@ -155,11 +162,12 @@ def load(settings: Settings) -> KeepCredentials:
         )
 
     payload = _keyring_payload(email)
+    token_file = _token_file()
 
-    if payload is None and TOKEN_FILE.exists():
-        payload = TOKEN_FILE.read_text(encoding="utf-8")
+    if payload is None and token_file.exists():
+        payload = token_file.read_text(encoding="utf-8")
         warnings.warn(
-            f"Master token lido de {TOKEN_FILE}, em texto puro. "
+            f"Master token lido de {token_file}, em texto puro. "
             "Refaça `mfit2keep keep-login` numa sessão gráfica para movê-lo ao keyring.",
             KeyringUnavailableWarning,
             stacklevel=2,
@@ -208,7 +216,7 @@ def stored_backend(settings: Settings) -> secrets_store.Backend:
 
     if _keyring_payload(settings.google_email) is not None:
         return secrets_store.Backend.KEYRING
-    if TOKEN_FILE.exists():
+    if _token_file().exists():
         # Arquivo de fallback é texto puro — precisa aparecer como tal.
         return secrets_store.Backend.PLAINTEXT
     return secrets_store.Backend.ABSENT
@@ -227,4 +235,4 @@ def forget(email: str) -> None:
     for account in (email, DEFAULT_ACCOUNT):
         with contextlib.suppress(KeyringError):
             keyring.delete_password(SERVICE, account)
-    TOKEN_FILE.unlink(missing_ok=True)
+    _token_file().unlink(missing_ok=True)

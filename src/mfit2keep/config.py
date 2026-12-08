@@ -3,6 +3,7 @@
 import os
 import re
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +16,8 @@ from mfit2keep.secure_io import write_secret
 #: `export` opcionais. O `\s+` obrigatório preserva `exportD=4` como variável
 #: própria, em vez de confundi-la com um `export`.
 _ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+_VALID_VAR_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ENV_LOCK = threading.Lock()
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 #: Repositório clonado (instalação editável): o .env e o .state ficam ao lado do código.
@@ -35,7 +38,8 @@ def _user_dir(kind: str) -> Path:
     """
     if sys.platform == "win32":
         variable = "APPDATA" if kind == "config" else "LOCALAPPDATA"
-        base = os.getenv(variable) or "~/AppData/Roaming"
+        default = "~/AppData/Roaming" if kind == "config" else "~/AppData/Local"
+        base = os.getenv(variable) or default
     elif sys.platform == "darwin":
         base = "~/Library/Application Support"
     else:
@@ -125,6 +129,20 @@ class Settings:
         return self.email, password
 
 
+def format_env_line(name: str, value: str) -> str:
+    """Formata uma linha ``NOME=VALOR`` segura contra injeção e truncamento no ``.env``."""
+    if not _VALID_VAR_NAME.match(name):
+        raise ConfigError(f"Nome de variável inválido: {name}")
+    if any(char in value for char in ("\n", "\r", "\0")):
+        raise ConfigError(f"Valor de {name} não pode conter quebra de linha.")
+    if any(char in value for char in ("#", '"', "'", "\\", "$")) or any(
+        char.isspace() for char in value
+    ):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'{name}="{escaped}"'
+    return f"{name}={value}"
+
+
 def replace_env_vars(new_lines: list[str]) -> Path:
     """Reescreve o ``.env`` trocando variáveis, preservando o resto do arquivo.
 
@@ -151,11 +169,18 @@ def replace_env_vars(new_lines: list[str]) -> Path:
         name.removesuffix("_ENC") for name in replaced if name.endswith("_ENC")
     }
 
-    previous = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
-    kept = _lines_to_keep(previous, obsolete)
+    with _ENV_LOCK:
+        try:
+            previous = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        except OSError as error:
+            raise ConfigError(f"Não consegui ler {path}: {error}") from error
+        kept = _lines_to_keep(previous, obsolete)
 
-    write_secret(path, "\n".join([*kept, *new_lines]) + "\n")
-    _assert_plaintext_is_gone(path, substituidos_por_cifrado)
+        try:
+            write_secret(path, "\n".join([*kept, *new_lines]) + "\n")
+        except OSError as error:
+            raise ConfigError(f"Não consegui atualizar {path}: {error}") from error
+        _assert_plaintext_is_gone(path, substituidos_por_cifrado)
     return path
 
 
@@ -171,7 +196,7 @@ def _lines_to_keep(previous: list[str], obsolete: set[str]) -> list[str]:
     for line in previous:
         if closing_quote is not None:
             # Ainda dentro do valor multilinha que está sendo removido.
-            if closing_quote in line:
+            if not _has_unclosed_quote(line, closing_quote):
                 closing_quote = None
             continue
         if _env_var_of(line) in obsolete:
@@ -181,12 +206,26 @@ def _lines_to_keep(previous: list[str], obsolete: set[str]) -> list[str]:
     return kept
 
 
+def _has_unclosed_quote(text: str, quote: str) -> bool:
+    escaped = False
+    for char in text:
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if char == quote:
+            return False
+    return True
+
+
 def _unclosed_quote(line: str) -> str | None:
     """Aspa que abre o valor e não fecha na mesma linha, se houver."""
     value = line.split("=", 1)[1].lstrip() if "=" in line else ""
     for quote in ('"', "'"):
-        if value.startswith(quote) and value.count(quote) < 2:
-            return quote
+        if value.startswith(quote):
+            return quote if _has_unclosed_quote(value[1:], quote) else None
     return None
 
 
@@ -211,7 +250,7 @@ def _assert_plaintext_is_gone(path: Path, should_be_gone: set[str]) -> None:
     """
     if not should_be_gone:
         return
-    remaining = dotenv_values(path)
+    remaining = dotenv_values(path, interpolate=False)
     leftover = sorted(name for name in should_be_gone if remaining.get(name))
     if leftover:
         raise ConfigError(
@@ -227,7 +266,7 @@ def load_settings() -> Settings:
     e daí eles seriam herdados por qualquer subprocesso — inclusive os que o
     ``keyring`` dispara. ``dotenv_values`` devolve um dicionário e para por aí.
     """
-    from_file = dotenv_values(env_file())
+    from_file = dotenv_values(env_file(), interpolate=False)
 
     def get(name: str) -> str | None:
         value = from_file.get(name) or os.getenv(name)

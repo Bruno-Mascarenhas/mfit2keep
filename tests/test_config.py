@@ -5,8 +5,17 @@ from pathlib import Path
 import pytest
 from dotenv import dotenv_values
 
-from mfit2keep import config, secure_io
-from mfit2keep.config import ConfigError, Settings, env_file, load_settings, state_dir
+from mfit2keep import config, keep_auth, secure_io
+from mfit2keep.config import (
+    ConfigError,
+    Settings,
+    env_file,
+    format_env_line,
+    load_settings,
+    state_dir,
+)
+from mfit2keep.destinations import keep as keep_destination
+from mfit2keep.sources import mfit_api
 
 
 @pytest.fixture(autouse=True)
@@ -14,13 +23,17 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in (
         "MFIT_EMAIL",
         "MFIT_PASSWORD",
+        "MFIT_PASSWORD_ENC",
         "MFIT_TOKEN",
         "GOOGLE_EMAIL",
         "GOOGLE_MASTER_TOKEN",
+        "GOOGLE_MASTER_TOKEN_ENC",
         "MFIT2KEEP_STATE_DIR",
         "MFIT2KEEP_ENV_FILE",
         "XDG_STATE_HOME",
         "XDG_CONFIG_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -316,3 +329,72 @@ def test_encrypting_still_removes_the_plaintext(
     conteudo = dotenv_values(path)
     assert conteudo.get("MFIT_PASSWORD") is None
     assert conteudo.get("MFIT_PASSWORD_ENC") == "blob"
+
+
+def test_passwords_with_dollar_braces_are_not_interpolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MFIT_EMAIL", "vazam@exemplo.com")
+    write_env(tmp_path, "MFIT_PASSWORD=abc${MFIT_EMAIL}\n", monkeypatch)
+
+    assert load_settings().password == "abc${MFIT_EMAIL}"
+
+
+def test_multiline_secret_with_escaped_quotes_is_removed_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = write_env(
+        tmp_path,
+        'MFIT_EMAIL=eu@x.com\nMFIT_PASSWORD="a\\"b\nc"\n',
+        monkeypatch,
+    )
+
+    config.replace_env_vars(["MFIT_PASSWORD_ENC=blob"])
+
+    content = path.read_text(encoding="utf-8")
+    assert 'a\\"b' not in content
+    assert "\nc" not in content
+    assert dotenv_values(path, interpolate=False).get("MFIT_EMAIL") == "eu@x.com"
+
+
+@pytest.mark.parametrize(
+    "password",
+    [
+        "abc#def",
+        "abc def",
+        'aspas "duplas" e \\ barra',
+        "com 'simples' e ${VAR}",
+    ],
+)
+def test_format_env_line_round_trips_special_passwords(
+    password: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_env(tmp_path, format_env_line("MFIT_PASSWORD", password) + "\n", monkeypatch)
+
+    assert load_settings().password == password
+
+
+@pytest.mark.parametrize("bad_value", ["linha1\nlinha2", "linha1\rlinha2", "nulo\0aqui"])
+def test_format_env_line_rejects_control_chars(bad_value: str) -> None:
+    with pytest.raises(ConfigError, match="quebra de linha"):
+        format_env_line("MFIT_PASSWORD", bad_value)
+
+
+def test_windows_state_dir_falls_back_to_local_not_roaming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    assert config._user_dir("state").parts[-3:] == ("AppData", "Local", "mfit2keep")
+
+
+def test_runtime_state_dir_override_updates_all_state_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    estado = tmp_path / "estado-runtime"
+    monkeypatch.setenv("MFIT2KEEP_STATE_DIR", str(estado))
+
+    assert keep_auth._token_file() == estado / "keep_token.json"
+    assert mfit_api._token_cache() == estado / "mfit_token.json"
+    assert keep_destination._note_map_path() == estado / "keep_notes.json"
+    assert keep_destination._state_cache_path() == estado / "keep_state.json"

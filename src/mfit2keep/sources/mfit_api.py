@@ -12,12 +12,13 @@ prefixo ``Bearer``. O SPA guarda esse mesmo JWT no cookie ``client_token``.
 """
 
 import asyncio
+from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
 import httpx
 
-from mfit2keep.config import STATE_DIR, Settings
+from mfit2keep.config import STATE_DIR, Settings, state_dir
 from mfit2keep.secure_io import read_secret_json, write_secret_json
 
 type Json = Any
@@ -28,7 +29,12 @@ TIMEOUT = httpx.Timeout(20.0)
 RETRIABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 RETRY_ATTEMPTS = 3
 RETRY_INITIAL_DELAY = 1.0
-TOKEN_CACHE = STATE_DIR / "mfit_token.json"
+_DEFAULT_TOKEN_CACHE = STATE_DIR / "mfit_token.json"
+TOKEN_CACHE = _DEFAULT_TOKEN_CACHE
+
+
+def _token_cache() -> Path:
+    return TOKEN_CACHE if TOKEN_CACHE != _DEFAULT_TOKEN_CACHE else state_dir() / "mfit_token.json"
 
 
 class MfitError(RuntimeError):
@@ -84,12 +90,12 @@ class MfitClient:
         truncado (disco com bad block, escrita interrompida) precisa levar a um
         login novo, não derrubar o comando.
         """
-        cached = (read_secret_json(TOKEN_CACHE) or {}).get("token")
+        cached = (read_secret_json(_token_cache()) or {}).get("token")
         return cached if isinstance(cached, str) and cached else None
 
     def _store_token(self, token: str) -> None:
         # O JWT do MFIT vale ~400 dias: nasce 0600, sem passar por 0664.
-        write_secret_json(TOKEN_CACHE, {"token": token})
+        write_secret_json(_token_cache(), {"token": token})
 
     async def _login(self) -> str:
         email, password = self._settings.require_credentials()
@@ -119,7 +125,7 @@ class MfitClient:
             if self._token != rejected_token:
                 return
             self._token = None
-            TOKEN_CACHE.unlink(missing_ok=True)
+            _token_cache().unlink(missing_ok=True)
 
     # ---------------------------------------------------------------- requests
 
