@@ -48,33 +48,37 @@ def _id_suffix(external_id: str) -> str:
 class LocalMarkdownDestination(NoteDestination):
     def __init__(self, out_dir: Path) -> None:
         self._out_dir = out_dir
-        self._out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self._out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise LocalDestinationError(f"Não consegui criar {out_dir}: {error}") from error
 
     async def upsert(self, note: ChecklistNote) -> NoteResult:
         return await asyncio.to_thread(self._write, note)
 
     def _write(self, note: ChecklistNote) -> NoteResult:
         path = self._path_for(note)
-        previous = path.read_text(encoding="utf-8") if path.exists() else None
+        previous = _read_owned_markdown(path)
+        renamed = self._find_renamed_copies(note, keeping=path)
+        previous_marks = previous if previous is not None else (renamed[0][1] if renamed else None)
+        content = self._to_markdown(note, previous=previous_marks)
 
-        if previous is not None and not _STAMP_PATTERN.search(previous):
-            # Arquivo homônimo que o app não criou: melhor falhar do que
-            # destruir uma anotação do usuário.
-            raise LocalDestinationError(
-                f"{path} já existe e não foi criado pelo mfit2keep. "
-                "Escolha outra pasta com --saida ou mova o arquivo."
-            )
-
-        self._drop_renamed_copies(note, keeping=path)
-        # As marcações do arquivo anterior são preservadas: o usuário risca os
-        # exercícios feitos direto no .md.
-        content = self._to_markdown(note, previous=previous)
-
-        if previous == content:
+        if previous == content and not renamed:
             return NoteResult(note.title, Action.UNCHANGED, str(path))
 
-        path.write_text(content, encoding="utf-8")
-        return NoteResult(note.title, Action.UPDATED if previous else Action.CREATED, str(path))
+        try:
+            path.write_text(content, encoding="utf-8")
+        except OSError as error:
+            raise LocalDestinationError(f"Não consegui gravar {path}: {error}") from error
+
+        # Remove só após gravar o novo arquivo, preservando as marcações em caso de falha.
+        for old_path, _ in renamed:
+            old_path.unlink(missing_ok=True)
+        return NoteResult(
+            note.title,
+            Action.UPDATED if (previous is not None or renamed) else Action.CREATED,
+            str(path),
+        )
 
     def _path_for(self, note: ChecklistNote) -> Path:
         """Nome do arquivo com sufixo estável do treino.
@@ -87,16 +91,22 @@ class LocalMarkdownDestination(NoteDestination):
             return self._out_dir / f"{slug}.md"
         return self._out_dir / f"{slug}-{_id_suffix(note.external_id)}.md"
 
-    def _drop_renamed_copies(self, note: ChecklistNote, *, keeping: Path) -> None:
-        """Remove o arquivo antigo quando o treino foi renomeado no MFIT."""
+    def _find_renamed_copies(self, note: ChecklistNote, *, keeping: Path) -> list[tuple[Path, str]]:
+        """Localiza cópias antigas quando o treino foi renomeado no MFIT."""
         if not note.external_id:
-            return
+            return []
         stamp = _STAMP.format(note.external_id)
-        for path in self._out_dir.glob("*.md"):
-            if path == keeping:
+        found: list[tuple[Path, str]] = []
+        for path in sorted(self._out_dir.glob("*.md")):
+            if path == keeping or not path.is_file():
                 continue
-            if stamp in path.read_text(encoding="utf-8"):
-                path.unlink()
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError, UnicodeDecodeError:
+                continue
+            if stamp in text:
+                found.append((path, text))
+        return found
 
     async def purge(self, *, archive: bool = False) -> list[NoteResult]:
         return await asyncio.to_thread(self._purge, archive)
@@ -106,8 +116,14 @@ class LocalMarkdownDestination(NoteDestination):
         results: list[NoteResult] = []
 
         for path in sorted(self._out_dir.glob("*.md")):
+            if not path.is_file():
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError, UnicodeDecodeError:
+                continue
             # Sem o carimbo, o arquivo não é nosso — não se toca.
-            if not _STAMP_PATTERN.search(path.read_text(encoding="utf-8")):
+            if not _STAMP_PATTERN.search(text):
                 continue
             if archive:
                 archive_dir.mkdir(parents=True, exist_ok=True)
@@ -129,6 +145,28 @@ class LocalMarkdownDestination(NoteDestination):
             lines.append(f"- [{'x' if checked else ' '}] {item.text}")
         lines += ["", _STAMP.format(note.external_id or "")]
         return "\n".join(lines) + "\n"
+
+
+def _read_owned_markdown(path: Path) -> str | None:
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise LocalDestinationError(f"{path} já existe e não é um arquivo.")
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise LocalDestinationError(
+            f"{path} já existe e não foi criado pelo mfit2keep. "
+            "Escolha outra pasta com --saida ou mova o arquivo."
+        ) from error
+    if not _STAMP_PATTERN.search(content):
+        # Arquivo homônimo que o app não criou: melhor falhar do que
+        # destruir uma anotação do usuário.
+        raise LocalDestinationError(
+            f"{path} já existe e não foi criado pelo mfit2keep. "
+            "Escolha outra pasta com --saida ou mova o arquivo."
+        )
+    return content
 
 
 def _parse_checkboxes(markdown: str) -> list[tuple[str, bool]]:

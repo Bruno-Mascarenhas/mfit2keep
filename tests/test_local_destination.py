@@ -198,3 +198,45 @@ async def test_archiving_twice_does_not_overwrite_the_first(tmp_path: Path) -> N
         await destination.purge(archive=True)
 
     assert len(list((tmp_path / "arquivadas").glob("*.md"))) == 2
+
+
+async def test_renaming_workout_preserves_checkmarks_and_reports_updated(tmp_path: Path) -> None:
+    async with LocalMarkdownDestination(tmp_path) as destination:
+        created = await destination.upsert(note("1. Supino — 4x10", title="🏋️ A — Peito"))
+        old_path = Path(created.reference or "")
+        old_path.write_text(
+            old_path.read_text(encoding="utf-8").replace("- [ ] 1. Supino", "- [x] 1. Supino"),
+            encoding="utf-8",
+        )
+
+        updated = await destination.upsert(note("1. Supino — 4x10", title="🏋️ A — Peitoral"))
+
+    assert updated.action is Action.UPDATED
+    assert not old_path.exists()
+    assert "- [x] 1. Supino — 4x10" in Path(updated.reference or "").read_text(encoding="utf-8")
+
+
+async def test_non_utf8_file_and_md_directory_do_not_break_upsert_or_purge(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "estranho.md").write_bytes(b"\xff\xfe\x00\x00")
+    (tmp_path / "pasta.md").mkdir()
+
+    async with LocalMarkdownDestination(tmp_path) as destination:
+        created = await destination.upsert(note("1. Supino", title="🏋️ A — Peito"))
+        renamed = await destination.upsert(note("1. Supino", title="🏋️ A — Peitoral"))
+        purged = await destination.purge()
+
+    assert created.action is Action.CREATED
+    assert renamed.action is Action.UPDATED
+    assert [r.action for r in purged] == [Action.TRASHED]
+    assert (tmp_path / "estranho.md").exists()
+    assert (tmp_path / "pasta.md").is_dir()
+
+
+def test_out_dir_pointing_to_existing_file_raises_local_destination_error(tmp_path: Path) -> None:
+    arquivo = tmp_path / "notas"
+    arquivo.write_text("conteúdo", encoding="utf-8")
+
+    with pytest.raises(LocalDestinationError, match="Não consegui criar"):
+        LocalMarkdownDestination(arquivo)
