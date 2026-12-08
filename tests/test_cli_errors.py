@@ -1,12 +1,18 @@
 """Como a CLI traduz erro em mensagem — e o que ela nunca pode esconder."""
 
 import asyncio
+import json
+from pathlib import Path
 
 import pytest
 import typer
+from typer.testing import CliRunner
 
-from mfit2keep.cli import _run
+from mfit2keep import cli, secrets_store
+from mfit2keep.cli import _fail, _run, app
 from mfit2keep.config import ConfigError
+from mfit2keep.interchange import workouts_to_dict
+from mfit2keep.models import Exercise, Workout
 from mfit2keep.sources.mfit_api import MfitError
 
 
@@ -58,3 +64,79 @@ def test_keyboard_interrupt_is_never_swallowed() -> None:
 def test_lone_unexpected_error_propagates() -> None:
     with pytest.raises(ZeroDivisionError):
         _run(_raise(ZeroDivisionError("bug")))
+
+
+def test_fail_escapes_rich_markup_brackets() -> None:
+    with pytest.raises(typer.Exit) as info:
+        _fail(ConfigError("erro com [/] e [bold]"))
+
+    assert info.value.exit_code == 1
+
+
+def test_preview_prints_exercise_with_brackets_without_markup_error(tmp_path: Path) -> None:
+    arquivo = tmp_path / "treinos.json"
+    arquivo.write_text(
+        json.dumps(
+            workouts_to_dict(
+                [
+                    Workout(
+                        id="1",
+                        name="Treino [A] [/]",
+                        exercises=[Exercise(name="Supino [drop-set] [/]", reps="3x10")],
+                    )
+                ]
+            ),
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(app, ["preview", "--fonte", "arquivo", "--arquivo", str(arquivo)])
+
+    assert result.exit_code == 0
+    assert "[drop-set] [/]" in result.output
+
+
+def test_secrets_protect_handles_config_error_on_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = tmp_path / ".env"
+    env.write_text("MFIT_PASSWORD=segredo\n", encoding="utf-8")
+    monkeypatch.setenv("MFIT2KEEP_ENV_FILE", str(env))
+    monkeypatch.setattr(secrets_store, "cipher_available", lambda: True)
+    monkeypatch.setattr(secrets_store, "encrypt", lambda _k, _v: "blob")
+    monkeypatch.setattr(
+        cli,
+        "replace_env_vars",
+        lambda _lines: (_ for _ in ()).throw(ConfigError("sobra em texto puro [/]")),
+    )
+
+    result = CliRunner().invoke(app, ["segredos", "proteger", "--escrever"])
+
+    assert result.exit_code == 1
+    assert "sobra em texto puro [/]" in result.output
+
+
+def test_export_handles_os_error_cleanly(tmp_path: Path) -> None:
+    arquivo_treino = tmp_path / "treinos.json"
+    arquivo_treino.write_text(
+        json.dumps(workouts_to_dict([Workout(id="1", name="Peito", exercises=[])])),
+        encoding="utf-8",
+    )
+    pai_arquivo = tmp_path / "arquivo"
+    pai_arquivo.write_text("bloqueio", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "exportar",
+            "--fonte",
+            "arquivo",
+            "--arquivo",
+            str(arquivo_treino),
+            "--saida",
+            str(pai_arquivo / "saida.json"),
+        ],
+    )
+
+    assert result.exit_code == 1
