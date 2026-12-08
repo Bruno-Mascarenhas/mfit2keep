@@ -17,6 +17,8 @@ import json
 import os
 import secrets
 import sys
+import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,6 +30,9 @@ SECRET_MODE = 0o600
 SECRET_DIR_MODE = 0o700
 
 POSIX = os.name == "posix"
+_REPLACE_LOCK = threading.Lock()
+_WIN_REPLACE_ATTEMPTS = 8
+_WIN_REPLACE_DELAY = 0.01
 
 
 def ensure_private_dir(path: Path) -> None:
@@ -66,11 +71,24 @@ def write_secret(path: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        # os.replace é atômico nos dois sistemas, inclusive sobre arquivo existente.
-        os.replace(tmp, path)
+        with _REPLACE_LOCK:
+            _replace_file(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _replace_with_retry(tmp: Path, path: Path) -> None:
+    delay = _WIN_REPLACE_DELAY
+    for attempt in range(_WIN_REPLACE_ATTEMPTS):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == _WIN_REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(delay)
+            delay *= 2
 
 
 def write_secret_json(path: Path, data: dict[str, Any]) -> None:
@@ -144,6 +162,11 @@ if sys.platform == "win32":  # pragma: no cover - exercitado no runner Windows d
         os.lseek(descriptor, 0, os.SEEK_SET)
         msvcrt.locking(descriptor, msvcrt.LK_UNLCK, _LOCK_BYTES)
 
+    def _replace_file(tmp: Path, path: Path) -> None:
+        # No Windows, MoveFileExW devolve PermissionError (WinError 5/32)
+        # quando outro processo ou o antivírus segura o destino brevemente.
+        _replace_with_retry(tmp, path)
+
 else:
     import fcntl
 
@@ -152,6 +175,9 @@ else:
 
     def _unlock(descriptor: int) -> None:
         fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+    def _replace_file(tmp: Path, path: Path) -> None:
+        os.replace(tmp, path)
 
 
 def platform_summary() -> str:

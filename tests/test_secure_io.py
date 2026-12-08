@@ -216,3 +216,47 @@ def test_exclusive_lock_does_not_unlock_if_locking_failed(
         pass
 
     assert not unlocked
+
+
+def test_replace_with_retry_recovers_from_transient_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp = tmp_path / ".tmp"
+    alvo = tmp_path / "token.json"
+    tmp.write_text("novo", encoding="utf-8")
+    alvo.write_text("antigo", encoding="utf-8")
+
+    real_replace = os.replace
+    tentativas = 0
+
+    def flaky_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        nonlocal tentativas
+        tentativas += 1
+        if tentativas <= 2:
+            raise PermissionError("WinError 5")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(secure_io, "_WIN_REPLACE_DELAY", 0.0)
+    monkeypatch.setattr(os, "replace", flaky_replace)
+
+    secure_io._replace_with_retry(tmp, alvo)
+
+    assert tentativas == 3
+    assert alvo.read_text(encoding="utf-8") == "novo"
+
+
+def test_replace_with_retry_propagates_persistent_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp = tmp_path / ".tmp"
+    alvo = tmp_path / "token.json"
+    tmp.write_text("novo", encoding="utf-8")
+
+    def always_denied(_src: str | os.PathLike[str], _dst: str | os.PathLike[str]) -> None:
+        raise PermissionError("WinError 5")
+
+    monkeypatch.setattr(secure_io, "_WIN_REPLACE_DELAY", 0.0)
+    monkeypatch.setattr(os, "replace", always_denied)
+
+    with pytest.raises(PermissionError, match="WinError 5"):
+        secure_io._replace_with_retry(tmp, alvo)
