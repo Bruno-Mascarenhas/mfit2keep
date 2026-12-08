@@ -36,13 +36,13 @@ classifiers = [
 ]
 
 dependencies = [
-    "httpx>=0.28.1",
-    "python-dotenv>=1.2.3",
-    "typer>=0.27.2",
+    "httpx>=0.29.0",
+    "python-dotenv>=1.2.4",
+    "typer>=0.29.3",
     "rich>=15.0.0",
     # Google Keep: a API oficial é Workspace-only, conta pessoal só via gkeepapi.
     "gkeepapi>=0.17.1",
-    "gpsoauth>=2.0.0",
+    "gpsoauth>=3.0.1",
     "keyring>=25.7.0",
 ]
 
@@ -57,11 +57,11 @@ Issues = "https://github.com/Bruno-Mascarenhas/mfit2keep/issues"
 # por padrão, então o CI não precisa pedir.
 [dependency-groups]
 dev = [
-    "pytest>=9.1.1",
-    "pytest-asyncio>=1.4.0",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
     "respx>=0.23.1",
-    "ruff>=0.16.6",
-    "mypy>=2.3.1",
+    "ruff>=0.17.6",
+    "mypy>=2.4.1",
 ]
 
 [project.scripts]
@@ -82,6 +82,7 @@ packages = ["src/mfit2keep"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 addopts = "-q --strict-markers"
 
 [tool.ruff]
