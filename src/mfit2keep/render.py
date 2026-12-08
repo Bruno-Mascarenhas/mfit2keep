@@ -43,7 +43,7 @@ _NOT_A_UNIT = r"(?![^\W\d_])"
 _NOT_A_SEQUENCE = r"(?!\s*[-\u2013\u2014]\s*\d)"
 
 
-def _range(name: str, guard: str = "") -> str:
+def _range(name: str, guard: str = "", number: str = r"\d++") -> str:
     """A segunda ponta de uma faixa: "a 4", "-15", "até 20".
 
     O "a" só conta quando vem um número depois — senão "3x12 abdominais"
@@ -52,8 +52,8 @@ def _range(name: str, guard: str = "") -> str:
     deixar caractere ambíguo no fonte, como no resto do projeto.
     """
     return (
-        rf"(?:(?:\s*(?:até|ate|a)\s*(?P<{name}>\d++)"
-        rf"|\s*[-\u2013\u2014]\s*(?P<{name}_traco>\d++))"
+        rf"(?:(?:\s*(?:até|ate|a)\s*(?P<{name}>{number})"
+        rf"|\s*[-\u2013\u2014]\s*(?P<{name}_traco>{number}))"
         rf"{_NOT_A_SEQUENCE}{guard})?"
     )
 
@@ -74,9 +74,10 @@ _SETS_AND_REPS = re.compile(
     re.IGNORECASE,
 )
 
-#: Aeróbio: "35", "35 a 40", "30,5" — número solto, que na ficha é tempo.
+#: Aeróbio: "35", "35 a 40", "30,5", "20,5 a 25,5" — número solto, que na ficha é tempo.
 _DURATION = re.compile(
-    rf"^\s*(?P<minutes>\d++(?:[.,]\d++)?){_range('minutes_top', _NOT_A_UNIT)}\s*$",
+    rf"^\s*(?P<minutes>\d++(?:[.,]\d++)?)"
+    rf"{_range('minutes_top', _NOT_A_UNIT, number=r'\d++(?:[.,]\d++)?')}\s*$",
     re.IGNORECASE,
 )
 
@@ -165,7 +166,7 @@ def exercise_line(exercise: Exercise, options: RenderOptions) -> str:
     line = f"{exercise.name} — {' · '.join(parts)}" if parts else exercise.name
     if exercise.notes:
         line = f"{line} ({exercise.notes})"
-    if options.max_line_length and len(line) > options.max_line_length:
+    if options.max_line_length > 0 and len(line) > options.max_line_length:
         line = line[: options.max_line_length - 1].rstrip() + "…"
     return line
 

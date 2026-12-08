@@ -189,3 +189,56 @@ def test_line_break_in_a_field_is_flattened() -> None:
     }
 
     assert workouts_from_dict(payload)[0].exercises[0].name == "Supino Inclinado"
+
+
+def test_preexisting_suffix_does_not_collide_on_derived_ids() -> None:
+    payload = {
+        "format": FORMAT_NAME,
+        "version": FORMAT_VERSION,
+        "workouts": [
+            {"name": "Peito", "exercises": [{"name": "A"}]},
+            {"id": "peito-3", "name": "Outro", "exercises": [{"name": "B"}]},
+            {"name": "Peito", "exercises": [{"name": "C"}]},
+        ],
+    }
+
+    ids = [workout.id for workout in workouts_from_dict(payload)]
+
+    assert len(set(ids)) == 3
+
+
+def test_boolean_version_is_rejected() -> None:
+    with pytest.raises(InterchangeError, match="versão"):
+        workouts_from_dict({"format": FORMAT_NAME, "version": True, "workouts": []})
+
+
+def test_workout_name_line_break_is_flattened() -> None:
+    payload = {
+        "format": FORMAT_NAME,
+        "version": FORMAT_VERSION,
+        "workouts": [{"name": "Peito\nForte", "exercises": []}],
+    }
+
+    assert workouts_from_dict(payload)[0].name == "Peito Forte"
+
+
+def test_structured_workout_name_is_rejected() -> None:
+    payload = {
+        "format": FORMAT_NAME,
+        "version": FORMAT_VERSION,
+        "workouts": [{"name": {"x": 1}, "exercises": []}],
+    }
+
+    with pytest.raises(InterchangeError, match="Esperava texto"):
+        workouts_from_dict(payload)
+
+
+def test_non_list_falsy_exercises_is_rejected() -> None:
+    payload = {
+        "format": FORMAT_NAME,
+        "version": FORMAT_VERSION,
+        "workouts": [{"name": "Peito", "exercises": False}],
+    }
+
+    with pytest.raises(InterchangeError, match="não é uma lista"):
+        workouts_from_dict(payload)

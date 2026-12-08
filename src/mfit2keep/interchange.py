@@ -39,13 +39,16 @@ def workouts_to_dict(workouts: list[Workout]) -> dict[str, Any]:
 
 def workouts_from_dict(payload: dict[str, Any]) -> list[Workout]:
     """Lê o formato neutro, recusando o que não reconhece."""
+    if not isinstance(payload, dict):
+        raise InterchangeError(f"Esperava objeto JSON, veio {type(payload).__name__}.")
+
     if payload.get("format") != FORMAT_NAME:
         raise InterchangeError(
             f"Arquivo não é um export do mfit2keep (format={payload.get('format')!r})."
         )
 
     version = payload.get("version")
-    if version != FORMAT_VERSION:
+    if isinstance(version, bool) or version != FORMAT_VERSION:
         raise InterchangeError(
             f"Formato versão {version}, esperada {FORMAT_VERSION}. "
             "Atualize o mfit2keep ou exporte de novo."
@@ -73,10 +76,13 @@ def _with_unique_ids(treinos: list[Workout]) -> list[Workout]:
     resultado: list[Workout] = []
 
     for posicao, treino in enumerate(treinos):
-        identificador = treino.id or _slug(treino.name) or f"treino-{posicao + 1}"
-        if identificador in usados:
-            # Dois treinos com o mesmo nome e sem id: só a posição os separa.
-            identificador = f"{identificador}-{posicao + 1}"
+        base = treino.id or _slug(treino.name) or f"treino-{posicao + 1}"
+        identificador = base
+        sufixo = posicao + 1
+        while identificador in usados:
+            # Dois treinos com o mesmo nome ou colisão com sufixo pré-existente.
+            identificador = f"{base}-{sufixo}"
+            sufixo += 1
         usados.add(identificador)
         resultado.append(
             treino if treino.id == identificador else replace(treino, id=identificador)
@@ -114,13 +120,15 @@ def _workout_from_dict(raw: Any) -> Workout:
     if not isinstance(raw, dict):
         raise InterchangeError(f"Treino deveria ser um objeto, veio {type(raw).__name__}.")
 
-    raw_exercises = raw.get("exercises") or []
+    raw_exercises = raw.get("exercises")
+    if raw_exercises is None:
+        raw_exercises = []
     if not isinstance(raw_exercises, list):
         raise InterchangeError(f"'exercises' de {raw.get('name')!r} não é uma lista.")
 
     return Workout(
-        id=str(raw.get("id") or ""),
-        name=str(raw.get("name") or "Treino"),
+        id=_optional_text(raw.get("id")) or "",
+        name=_optional_text(raw.get("name")) or "Treino",
         letter=_optional_text(raw.get("letter")),
         description=_optional_text(raw.get("description")),
         exercises=[_exercise_from_dict(item) for item in raw_exercises],

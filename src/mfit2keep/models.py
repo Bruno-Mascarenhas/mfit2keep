@@ -48,11 +48,16 @@ class Workout:
         if not self.letter:
             return name
 
-        letter = self.letter.upper()
+        letter = self.letter.strip().upper()
+        if not letter:
+            return name
+        if not name:
+            return letter
+
         match = _LETTER_PREFIX.match(name.upper())
         if name.upper() == letter or (match and match.group(1) == letter):
             return name
-        return f"{self.letter} — {name}"
+        return f"{letter} — {name}"
 
 
 @dataclass(frozen=True, slots=True)

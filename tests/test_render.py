@@ -278,3 +278,25 @@ def test_cardio_line_reads_like_the_watch_shows_it() -> None:
 
 def test_exercise_without_reps_survives_the_shortening() -> None:
     assert watch_reps(Exercise(name="Prancha"), RepsMode.MIN) is None
+
+
+def test_title_normalizes_lowercase_letter_and_handles_empty_name() -> None:
+    assert Workout(id="1", name="Peito", letter="a").title == "A — Peito"
+    assert Workout(id="1", name="", letter="A").title == "A"
+    assert Workout(id="1", name="Peito", letter="   ").title == "Peito"
+
+
+def test_negative_max_line_length_does_not_truncate() -> None:
+    line = exercise_line(Exercise(name="Supino Reto"), RenderOptions(max_line_length=-5))
+
+    assert line == "Supino Reto"
+
+
+def test_cardio_decimal_range_gets_minutes_in_every_mode() -> None:
+    esteira = Exercise(name="Esteira Caminhada", reps="20,5 a 25,5", muscle_group="Aeróbio")
+
+    assert {mode.value: watch_reps(esteira, mode) for mode in RepsMode} == {
+        "mfit": "20,5 a 25,5 min",
+        "min": "20,5 min",
+        "max": "25,5 min",
+    }
